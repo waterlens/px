@@ -110,6 +110,8 @@ impl Supervisor {
             no_proxy: "localhost".into(),
             env,
             target_env: BTreeMap::new(),
+            allow_tailscale: false,
+            allow_ssh: false,
             deny_executables: Vec::new(),
             mask_paths: Vec::new(),
             linux: None,
@@ -1699,6 +1701,8 @@ mod linux {
         // SAFETY: cannot fail. As an integer: musl's pointer could not be shared.
         let this = unsafe { libc::pthread_self() } as usize;
         let done = AtomicBool::new(false);
+        // Before the first signal, which would otherwise end the process.
+        count_signals(libc::SA_RESTART);
         thread::scope(|scope| {
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {

@@ -58,9 +58,18 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       # Without namespaces the tests still pass, so look for the SKIPPED line.
+      # Linux also tests the musl build that the release ships: it has had
+      # bugs of its own.
       - name: Test
         run: |
-          cargo test --locked -- --show-output 2>&1 | tee test.log
-          if grep -m1 'SKIPPED for namespace mode' test.log; then
-            exit 1
+          run_tests() {
+            cargo test --locked "$@" -- --show-output 2>&1 | tee test.log
+            if grep -m1 'SKIPPED for namespace mode' test.log; then
+              exit 1
+            fi
+          }
+          run_tests
+          if [ "$RUNNER_OS" = Linux ]; then
+            rustup target add x86_64-unknown-linux-musl
+            run_tests --target x86_64-unknown-linux-musl
           fi

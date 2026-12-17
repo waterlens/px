@@ -132,7 +132,7 @@ impl Mihomo {
         let _ = fs::remove_file(&socket);
         let log_path = dir.path().join("mihomo.log");
         let log = dir.create("mihomo.log")?;
-        let mut command = Command::new(binary);
+        let mut command = listening_only_on(port, binary);
         configure(&mut command, dir.path());
         command
             // Lets px ask whether the node was understood; relative to `-d`.
@@ -300,6 +300,31 @@ fn kill(child: &mut Child) {
     // Both fail only if the child is gone already.
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// The target may connect to every TCP port of this machine, so mihomo may not
+/// listen on any but `port`: its controller, DNS server or other inbounds would
+/// take the target past the node. Seatbelt also stops those that a template
+/// opens late or that a reload opens again.
+#[cfg(target_os = "macos")]
+fn listening_only_on(port: u16, binary: &Path) -> Command {
+    // Allows only, after a deny that names nothing: of an allow and a deny that
+    // both name a host and port, the one that wins depends on the port numbers.
+    let profile = format!(
+        "(version 1)(allow default)(deny network-inbound)\
+         (allow network-inbound (local unix-socket))\
+         (allow network-inbound (local udp \"*:*\"))\
+         (allow network-inbound (local tcp \"localhost:{port}\"))"
+    );
+    let mut command = Command::new("/usr/bin/sandbox-exec");
+    command.arg("-p").arg(profile).arg("--").arg(binary);
+    command
+}
+
+/// On Linux the target's own sandbox keeps it away from mihomo's other ports.
+#[cfg(not(target_os = "macos"))]
+fn listening_only_on(_port: u16, binary: &Path) -> Command {
+    Command::new(binary)
 }
 
 /// Arguments, environment and process attributes of every mihomo px runs.
@@ -678,6 +703,37 @@ mod tests {
         assert!(choose_port(Some(tcp.local_addr().unwrap().port())).is_err());
         let udp = UdpSocket::bind((LISTEN_HOST, 0)).unwrap();
         assert!(choose_port(Some(udp.local_addr().unwrap().port())).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mihomo_may_listen_on_its_port_only() {
+        let port = choose_port(None).unwrap();
+        // Free again once the statement ends.
+        let other = TcpListener::bind((LISTEN_HOST, 0)).unwrap().local_addr();
+        let other = other.unwrap().port();
+        let perl = |code: String| {
+            let script = format!("use IO::Socket; {code} or exit 1");
+            let mut perl = listening_only_on(port, Path::new("/usr/bin/perl"));
+            perl.args(["-e", &script]).status().unwrap().success()
+        };
+        let tcp = |host: &str, port: u16| {
+            perl(format!(
+                "IO::Socket::INET->new(Listen => 1, LocalAddr => '{host}', LocalPort => {port})"
+            ))
+        };
+        assert!(tcp("127.0.0.1", port) && tcp("0.0.0.0", port));
+        assert!(!tcp("127.0.0.1", other) && !tcp("0.0.0.0", 0));
+        // What mihomo needs besides.
+        assert!(perl(format!(
+            "IO::Socket::INET->new(Proto => 'udp', LocalAddr => '127.0.0.1', LocalPort => {other})"
+        )));
+        let dir = TempDir::new().unwrap();
+        let socket = dir.path().join("ctl.sock");
+        let socket = socket.to_str().unwrap();
+        assert!(perl(format!(
+            "IO::Socket::UNIX->new(Listen => 1, Local => '{socket}')"
+        )));
     }
 
     #[test]

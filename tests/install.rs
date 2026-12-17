@@ -2,6 +2,8 @@
 //! release from a local directory. Each case runs under every shell found
 //! among `/bin/sh`, `/bin/dash` and `/bin/bash`, with umask 022.
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -37,6 +39,18 @@ fi
 printf '%s' "$format" | sed "s|%{http_code}|$code|; s|%{url_effective}|$url|"
 "#;
 
+/// The architecture install.sh installs for: under Rosetta, the Mac's own.
+fn native_arch() -> &'static str {
+    let translated = Command::new("/usr/sbin/sysctl")
+        .args(["-n", "sysctl.proc_translated"])
+        .output()
+        .is_ok_and(|output| output.stdout == b"1\n");
+    match translated {
+        true => "aarch64",
+        false => std::env::consts::ARCH,
+    }
+}
+
 struct Fixture {
     dir: PathBuf,
     shell: PathBuf,
@@ -61,7 +75,7 @@ impl Fixture {
         } else {
             "unknown-linux-musl"
         };
-        let asset = format!("px-v9.8.7-{}-{os}.tar.gz", std::env::consts::ARCH);
+        let asset = format!("px-v9.8.7-{}-{os}.tar.gz", native_arch());
         let fixture = Self {
             dir,
             shell: shell.into(),
@@ -92,9 +106,7 @@ impl Fixture {
     }
 
     fn write(&self, path: &str, contents: &str, mode: u32) {
-        let path = self.path(path);
-        fs::write(&path, contents).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        common::write_program(&self.path(path), contents, mode);
     }
 
     fn release_file(&self, name: &str) -> PathBuf {

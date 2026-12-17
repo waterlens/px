@@ -1,9 +1,11 @@
 //! Runs the real `px` with a fake mihomo first in `PATH`: what mihomo is given,
 //! when the target may start, how it ends, and that nothing is left behind.
 
+mod common;
+
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -75,8 +77,7 @@ impl Fixture {
 
     fn script(&self, name: &str, script: &str) -> PathBuf {
         let path = self.dir.join("bin").join(name);
-        fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_program(&path, &format!("#!/bin/sh\n{script}"), 0o755);
         path
     }
 
@@ -864,6 +865,86 @@ fn a_signal_ends_every_startup_phase() {
     }
 }
 
+/// The real supervisor, not only the sandbox, lets the target serve itself.
+#[test]
+fn the_target_can_use_loopback_tcp() {
+    let mut ips = vec!["127.0.0.1"];
+    match TcpListener::bind("[::1]:0") {
+        Ok(_) => ips.push("::1"),
+        Err(_) => eprintln!("SKIPPED for IPv6: this machine has no ::1"),
+    }
+    both_modes("", |fixture| {
+        fixture.helper("loopback", "");
+        let args = [&["--", "loopback"][..], &ips].concat();
+        let done = fixture.run(&args);
+        assert!(done.status.success(), "{done:?}");
+        assert!(done.stdout.contains("loopback works\n"), "{done:?}");
+    });
+}
+
+/// A custom template may give mihomo a controller on TCP, which could switch
+/// it to direct connections.
+#[test]
+fn the_tcp_controllers_of_mihomo_stay_out_of_reach() {
+    for namespaces in [true, false] {
+        let config = format!(
+            "default_node = \"test\"\nmihomo_template = \"custom.tmpl\"\n\
+             linux_namespaces = {namespaces}\nallow_tailscale = false\nallow_ssh = false\n\
+             [env]\nkeep = [\"PATH\", \"TMPDIR\"]\n"
+        );
+        let fixture = Fixture::with_config("", &config);
+        let controllers = [free_port(), free_port()].map(|port| format!("127.0.0.1:{port}"));
+        let template = format!(
+            "mixed-port: {{{{LISTEN_PORT}}}}\nexternal-controller: {}\n\
+             external-controller-tls: '{}'\n",
+            controllers[0], controllers[1]
+        );
+        fs::write(fixture.dir.join("custom.tmpl"), template).unwrap();
+        fixture.helper("probe", "");
+        let script = "fetch && probe \"$@\"";
+        let args = [
+            &["--", "sh", "-c", script, "sh"][..],
+            &controllers.each_ref().map(String::as_str),
+        ]
+        .concat();
+        let done = fixture.run(&args);
+        assert!(done.status.success(), "{done:?}");
+        assert!(done.stdout.contains("reply: loaded\n"), "{done:?}");
+        assert_eq!(fixture.record("controller-reached"), None, "{done:?}");
+        // On macOS mihomo runs in a sandbox of its own, which refuses them.
+        let (opened, refused) = match cfg!(target_os = "macos") {
+            true => (String::new(), controllers.join("\n")),
+            false => (controllers.join("\n"), String::new()),
+        };
+        let record = |name| fixture.record(name).unwrap_or_default();
+        assert_eq!(
+            (record("controllers"), record("refused")),
+            (opened, refused)
+        );
+        fixture.assert_clean();
+    }
+}
+
+/// Neither mihomo nor the target could get a profile of its own there.
+#[cfg(target_os = "macos")]
+#[test]
+fn px_refuses_to_run_in_a_sandbox() {
+    let fixture = Fixture::new(false, "");
+    let proof = fixture.dir.join("started");
+    let profile = "(version 1)(allow default)";
+    let px = env!("CARGO_BIN_EXE_px");
+    let args = ["-p", profile, px, "--", "touch", proof.to_str().unwrap()];
+    let sandbox = Path::new("/usr/bin/sandbox-exec");
+    let done = Running::new(&mut fixture.command_as(sandbox, &args)).finish();
+    assert_eq!(done.status.code(), Some(1), "{done:?}");
+    assert_eq!(done.stdout, "");
+    let lines: Vec<_> = done.stderr.lines().collect();
+    assert!(lines.len() == 1 && lines[0].starts_with("px: "), "{done:?}");
+    assert_eq!(fixture.record("pid"), None, "mihomo was started");
+    assert!(!proof.exists(), "the target was started");
+    fixture.assert_clean();
+}
+
 // ---------------------------------------------------------------- helpers
 
 /// Not a test: the programs that `Fixture::helper` puts in `PATH`.
@@ -877,6 +958,8 @@ fn helper() {
         "mihomo" => fake_mihomo(),
         "fetch" => fetch(),
         "count-interrupts" => count_interrupts(),
+        "loopback" => loopback(),
+        "probe" => probe(),
         _ => panic!("{role}"),
     }
 }
@@ -964,8 +1047,41 @@ fn fake_mihomo() -> ! {
         _ => {}
     }
 
-    // From here on in the order of the real one: the control socket; a lock; the
-    // proxies; the port; the end of the load and of the lock.
+    // From here on in the order of the real one: the control socket and a TCP
+    // controller; a lock; the proxies; the port; the end of the load and of the
+    // lock; a TCP controller with TLS, which mihomo 1.19 opened 6 to 74 ms after
+    // the port.
+    let setting = |key: &str| {
+        let value = config
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'));
+        let value = value?.trim().trim_matches(['\'', '"']);
+        (!value.is_empty()).then(|| value.to_owned())
+    };
+    let variable = std::env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER").ok();
+    let controllers = [
+        variable
+            .filter(|value| !value.is_empty())
+            .or_else(|| setting("external-controller")),
+        setting("external-controller-tls"),
+    ];
+    // A controller that it cannot open it logs, and goes on.
+    let (mut opened, mut refused) = (Vec::new(), Vec::new());
+    let mut open = |address: &String| match TcpListener::bind(address) {
+        Ok(listener) => {
+            opened.push(address.clone());
+            let (write, address) = (write.clone(), address.clone());
+            thread::spawn(move || {
+                for _ in listener.incoming() {
+                    write("controller-reached", &address);
+                }
+            });
+        }
+        Err(error) => {
+            println!("level=error msg=\"External controller listen error: {error}\"");
+            refused.push(address.clone());
+        }
+    };
     let state = Arc::new(FakeState::default());
     if behaviour != "has-no-control-socket" {
         let control = UnixListener::bind(dir.join(socket)).unwrap();
@@ -979,6 +1095,9 @@ fn fake_mihomo() -> ! {
                 state.control(stream.unwrap(), node, &write);
             }
         });
+    }
+    if let Some(address) = &controllers[0] {
+        open(address);
     }
     match behaviour.as_str() {
         "never-loads" => forever(),
@@ -1023,6 +1142,12 @@ fn fake_mihomo() -> ! {
     }
     state.loaded.store(true, Ordering::SeqCst);
     drop(load);
+    if let Some(address) = &controllers[1] {
+        thread::sleep(Duration::from_millis(50));
+        open(address);
+    }
+    write("controllers", &opened.join("\n"));
+    write("refused", &refused.join("\n"));
     if behaviour == "catches-the-plan" {
         // Open for a moment only, until the child of px has read it.
         let plan = loop {
@@ -1141,6 +1266,36 @@ fn count_interrupts() {
     thread::sleep(Duration::from_millis(300));
     println!("interrupts: {}", COUNT.load(Ordering::Relaxed));
     fetch();
+}
+
+/// Bind, listen, accept and connect on the loopback addresses it is given.
+fn loopback() {
+    for ip in std::env::var("PX_TEST_ARGS").unwrap().lines() {
+        let listener = TcpListener::bind((ip.parse::<IpAddr>().unwrap(), 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        let mut received = [0; 4];
+        client.write_all(b"ping").unwrap();
+        server.read_exact(&mut received).unwrap();
+        server.write_all(&received).unwrap();
+        client.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"ping");
+    }
+    println!("loopback works");
+}
+
+/// Connect to the addresses it is given and to every controller of mihomo.
+fn probe() {
+    let record = PathBuf::from(std::env::var("PX_TEST_RECORD").unwrap());
+    eventually("the controllers", || record.join("controllers").exists());
+    let opened = fs::read_to_string(record.join("controllers")).unwrap();
+    let given = std::env::var("PX_TEST_ARGS").unwrap();
+    for address in given.lines().chain(opened.lines()) {
+        if TcpStream::connect(address).is_ok() {
+            println!("reached {address}");
+            std::process::exit(1);
+        }
+    }
 }
 
 fn open_pty() -> (fs::File, OwnedFd) {

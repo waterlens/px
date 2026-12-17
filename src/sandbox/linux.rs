@@ -10,6 +10,7 @@ mod bridge;
 mod broker;
 mod filter;
 mod hide;
+mod listeners;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, OsStr, OsString};
@@ -149,12 +150,13 @@ fn enter_namespaces(
         "the supervisor is gone"
     );
 
-    // Not `network_baseline`: its netlink ban breaks `getifaddrs`, and UDP has
-    // nowhere to go in here. For the same reason the returned fallback, which
-    // means that an old Landlock does not filter TCP, needs no second filter.
+    // Nothing in here but loopback, the forwarder and what the target opens
+    // itself: no Landlock rules for TCP, whatever the kernel, and no static
+    // socket filter either, whose netlink ban breaks `getifaddrs`. UDP has
+    // nowhere to go.
     Sandbox::apply_seccomp(
         &capabilities(port)?,
-        SeccompOpts::network_fallback().with_vsock_denied(),
+        SeccompOpts::external_tcp().with_vsock_denied(),
     )?;
     Ok(())
 }

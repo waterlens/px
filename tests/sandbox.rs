@@ -4,11 +4,16 @@
 //!
 //! Tests for all platforms come first; then one module for each.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::fd::AsRawFd;
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
+    UdpSocket,
+};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
@@ -32,6 +37,10 @@ const DIR: &str = "PX_TEST_DIR";
 const PORT: &str = "PX_TEST_PORT";
 const GREETING: &str = "PX_TEST_GREETING";
 const BLOCKED: &str = "PX_TEST_BLOCKED";
+const ADDRESSES: &str = "PX_TEST_ADDRESSES";
+const TARGET: &str = "PX_TEST_TARGET";
+const MODE: &str = "PX_TEST_MODE";
+const IPV6: &str = "PX_TEST_IPV6";
 const TIMEOUT: Duration = Duration::from_secs(60);
 const TRANSFER: usize = 16 << 20;
 
@@ -109,12 +118,7 @@ impl Supervisor {
             proxy_url: format!("http://127.0.0.1:{port}"),
             no_proxy: "localhost".into(),
             env,
-            target_env: BTreeMap::new(),
-            allow_tailscale: false,
-            allow_ssh: false,
-            deny_executables: Vec::new(),
-            mask_paths: Vec::new(),
-            linux: None,
+            ..Plan::default()
         };
         Self {
             mode,
@@ -148,8 +152,8 @@ impl Supervisor {
         fs::create_dir_all(self.work_path("bin")).unwrap();
         let path = self.work_path("bin").join(name);
         let marker = self.work_path(&format!("{name}.ran"));
-        fs::write(&path, format!("#!/bin/sh\n: > '{}'\n", marker.display())).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let script = format!("#!/bin/sh\n: > '{}'\n", marker.display());
+        common::write_program(&path, &script, 0o755);
         path
     }
 
@@ -195,6 +199,8 @@ impl Supervisor {
         self.env(DIR, dir);
         self.env(PORT, self.plan.port.to_string());
         self.env(GREETING, platform::greeting(self.mode));
+        self.env(MODE, format!("{:?}", self.mode));
+        self.env(IPV6, if has_ipv6() { "1" } else { "" });
         let mut args = Vec::new();
         for name in [
             "http_proxy",
@@ -220,6 +226,49 @@ impl Supervisor {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    /// `run_inside`, while `outside` works with the work dir next to it.
+    fn run_beside(&mut self, role: &str, outside: impl FnOnce(&Path) + Send) {
+        /// Also if the target fails: then the outside stops waiting for it.
+        struct Ended<'a>(&'a Path);
+        impl Drop for Ended<'_> {
+            fn drop(&mut self) {
+                post(self.0, "ended", "");
+            }
+        }
+        let work = self.work.0.clone();
+        thread::scope(|scope| {
+            let outside = scope.spawn(|| outside(&work));
+            let ended = Ended(&work);
+            self.run_inside(role);
+            drop(ended);
+            outside.join().unwrap();
+        });
+    }
+}
+
+/// Hand `content` to the other side of the sandbox, all at once.
+fn post(dir: &Path, name: &str, content: &str) {
+    let partial = dir.join(format!("{name}.partial"));
+    fs::write(&partial, content).unwrap();
+    fs::rename(partial, dir.join(name)).unwrap();
+}
+
+/// Wait for what the other side posts.
+fn collect(dir: &Path, name: &str) -> String {
+    let path = dir.join(name);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if let Ok(content) = fs::read_to_string(&path) {
+            return content;
+        }
+        let ended = dir.join("ended").exists();
+        assert!(
+            Instant::now() < deadline && !ended,
+            "nothing posted as {name}"
+        );
+        thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -267,32 +316,107 @@ fn eventually(what: &str, condition: impl Fn() -> bool) {
     }
 }
 
-/// An address of this machine that is not its loopback. Those of tunnels do not
-/// count: whoever runs the tunnel may answer instead of the machine itself.
-fn lan_address() -> Option<IpAddr> {
+/// An address of this machine.
+struct Own {
+    ip: IpAddr,
+    /// Of IPv4 addresses.
+    netmask: Option<Ipv4Addr>,
+    tunnel: bool,
+}
+
+/// The addresses of this machine other than loopback and IPv6 link-local.
+fn addresses_of_this_machine() -> Vec<Own> {
     let mut list = std::ptr::null_mut();
+    let mut found = Vec::new();
     // SAFETY: the list and all it points to are valid until `freeifaddrs`.
     unsafe {
         assert_eq!(libc::getifaddrs(&raw mut list), 0);
-        let mut found = None;
         let mut next = list;
         while let Some(interface) = next.as_ref() {
             next = interface.ifa_next;
             let flags = interface.ifa_flags as i32;
-            let suitable = flags & libc::IFF_UP != 0
-                && flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) == 0;
             let Some(address) = interface.ifa_addr.as_ref() else {
                 continue;
             };
-            if suitable && i32::from(address.sa_family) == libc::AF_INET {
-                let address = &*interface.ifa_addr.cast::<libc::sockaddr_in>();
-                found = Some(u32::from_be(address.sin_addr.s_addr).into());
-                break;
+            let ip = match i32::from(address.sa_family) {
+                libc::AF_INET => {
+                    let address = &*interface.ifa_addr.cast::<libc::sockaddr_in>();
+                    IpAddr::V4(u32::from_be(address.sin_addr.s_addr).into())
+                }
+                libc::AF_INET6 => {
+                    let address = &*interface.ifa_addr.cast::<libc::sockaddr_in6>();
+                    IpAddr::V6(address.sin6_addr.s6_addr.into())
+                }
+                _ => continue,
+            };
+            let link_local = matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local());
+            if flags & libc::IFF_UP == 0 || ip.is_loopback() || link_local {
+                continue;
             }
+            let netmask = if ip.is_ipv4() && !interface.ifa_netmask.is_null() {
+                let netmask = &*interface.ifa_netmask.cast::<libc::sockaddr_in>();
+                Some(u32::from_be(netmask.sin_addr.s_addr).into())
+            } else {
+                None
+            };
+            let tunnel = flags & libc::IFF_POINTOPOINT != 0;
+            found.push(Own {
+                ip,
+                netmask,
+                tunnel,
+            });
         }
         libc::freeifaddrs(list);
-        found.map(IpAddr::V4)
     }
+    found
+}
+
+/// An IPv4 address of this machine that is not its loopback. Those of tunnels
+/// do not count: whoever runs the tunnel may answer instead of the machine.
+fn lan_address() -> Option<IpAddr> {
+    let mut addresses = addresses_of_this_machine().into_iter();
+    addresses
+        .find(|own| own.ip.is_ipv4() && !own.tunnel)
+        .map(|own| own.ip)
+}
+
+/// An address in the network of `lan_address` that is not this machine's.
+fn neighbour() -> Option<IpAddr> {
+    let own = addresses_of_this_machine();
+    let lan = own.iter().find(|own| own.ip.is_ipv4() && !own.tunnel)?;
+    let (IpAddr::V4(ip), Some(netmask)) = (lan.ip, lan.netmask) else {
+        return None;
+    };
+    let (ip, netmask) = (u32::from(ip), u32::from(netmask));
+    let hosts = (1..=2).map(|host| (ip & netmask) | host);
+    let mut others = hosts.filter(|&host| host & !netmask != !netmask && host != ip);
+    others.next().map(|host| Ipv4Addr::from(host).into())
+}
+
+/// Each address of this machine, as it is and, if IPv6 can take it, mapped.
+fn other_addresses() -> Vec<IpAddr> {
+    let ipv6 = has_ipv6();
+    let mut list = Vec::new();
+    for Own { ip, .. } in addresses_of_this_machine() {
+        match ip {
+            IpAddr::V4(v4) => {
+                list.push(ip);
+                list.extend(ipv6.then(|| IpAddr::from(v4.to_ipv6_mapped())));
+            }
+            IpAddr::V6(_) if ipv6 => list.push(ip),
+            IpAddr::V6(_) => {}
+        }
+    }
+    list
+}
+
+/// Whether this machine has `::1`.
+fn has_ipv6() -> bool {
+    let has = TcpListener::bind("[::1]:0").is_ok();
+    if !has {
+        eprintln!("SKIPPED for IPv6: this machine has no ::1");
+    }
+    has
 }
 
 /// A listener on `address` that nobody but the tests connects to.
@@ -329,34 +453,63 @@ fn everything_else_on_the_network_fails() {
             "1.1.1.1:443".to_string(),
             format!("1.1.1.1:{proxy_port}"),
             "[2606:4700:4700::1111]:443".to_string(),
+            "[::ffff:1.1.1.1]:443".to_string(),
         ];
+        match neighbour() {
+            Some(ip) => blocked.extend([9, proxy_port].map(|p| SocketAddr::new(ip, p).to_string())),
+            None => eprintln!("SKIPPED: other machines in the LAN, this one is in none"),
+        }
+        // Nothing listens there, so any answer but a refusal means it got through.
+        let mut this_machine: Vec<_> = other_addresses().into_iter().map(|ip| (ip, 9)).collect();
         let mut listeners = Vec::new();
-        match lan_address() {
+        if cfg!(target_os = "macos") {
+            // Seatbelt cannot tell these from loopback, where TCP is open.
+            this_machine.push((Ipv4Addr::LOCALHOST.into(), 9));
+            if has_ipv6() {
+                this_machine.push((Ipv6Addr::LOCALHOST.into(), 9));
+            }
+            let udp = this_machine
+                .into_iter()
+                .map(|a| SocketAddr::from(a).to_string());
+            supervisor.env(ADDRESSES, udp.collect::<Vec<_>>().join(","));
+        } else {
+            blocked.extend(
+                this_machine
+                    .into_iter()
+                    .map(|a| SocketAddr::from(a).to_string()),
+            );
+        }
+        match lan_address().filter(|_| cfg!(target_os = "linux")) {
             Some(address) => {
-                // Landlock only sees that the second one has the right port. For
-                // Seatbelt all addresses of this machine are the same.
-                let ports = [0, proxy_port];
-                let ports = &ports[..if cfg!(target_os = "macos") { 1 } else { 2 }];
-                for &port in ports {
+                // Landlock only sees that the second one has the right port.
+                for port in [0, proxy_port] {
                     let listener = reachable_listener((address, port));
                     blocked.push(listener.local_addr().unwrap().to_string());
                     listeners.push(listener);
                 }
             }
-            None => eprintln!("SKIPPED: LAN addresses, this machine has none"),
+            None => eprintln!("SKIPPED: LAN listeners, this machine has none or is a Mac"),
         }
-        // Another service on the host's loopback.
-        let local = TcpListener::bind("127.0.0.1:0").unwrap();
-        local.set_nonblocking(true).unwrap();
-        blocked.push(local.local_addr().unwrap().to_string());
-        listeners.push(local);
+        // Other services on the host's loopback, also by way of "this host".
+        for service in loopback_services() {
+            let address = service.local_addr().unwrap();
+            let mut ips = match address {
+                SocketAddr::V4(_) => vec!["127.0.0.1", "0.0.0.0"],
+                SocketAddr::V6(_) => vec!["::1", "::"],
+            };
+            if address.is_ipv4() && has_ipv6() {
+                ips.push("::ffff:127.0.0.1");
+            }
+            for ip in ips {
+                let ip = ip.parse().unwrap();
+                blocked.push(SocketAddr::new(ip, address.port()).to_string());
+            }
+            listeners.push(service);
+        }
 
         supervisor.env(BLOCKED, blocked.join(","));
         supervisor.run_inside("blocked");
-        for listener in listeners {
-            let error = listener.accept().expect_err("the sandbox got through");
-            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        }
+        assert_untouched(&listeners);
     }
 }
 
@@ -544,6 +697,190 @@ fn a_bad_plan_is_fatal() {
     }
 }
 
+#[test]
+fn loopback_tcp_works() {
+    for mode in modes() {
+        Supervisor::new(mode).run_inside("loopback");
+    }
+}
+
+#[test]
+fn loopback_tcp_works_between_processes() {
+    for mode in modes() {
+        Supervisor::new(mode).run_inside("family");
+    }
+}
+
+#[test]
+fn localhost_reaches_a_listener_on_either_loopback_address() {
+    for mode in modes() {
+        Supervisor::new(mode).run_inside("localhost");
+    }
+}
+
+#[test]
+fn loopback_tcp_works_in_many_threads() {
+    for mode in modes() {
+        Supervisor::new(mode).run_inside("threads");
+    }
+}
+
+/// As in an empty network, so that clients go on to the next address.
+#[test]
+fn a_loopback_port_without_a_listener_of_the_sandbox_is_closed() {
+    for mode in modes() {
+        let mut supervisor = Supervisor::new(mode);
+        let services = loopback_services();
+        supervisor.env(BLOCKED, listed(&services));
+        supervisor.run_inside("closed-ports");
+        assert_untouched(&services);
+    }
+}
+
+#[test]
+fn the_network_cannot_reach_a_listener_of_the_sandbox() {
+    let mut binds = vec!["0.0.0.0:0".to_string()];
+    if has_ipv6() {
+        binds.extend(["[::]:0".into(), "[::ffff:0.0.0.0]:0".into()]);
+    }
+    for ip in other_addresses() {
+        binds.push(SocketAddr::new(ip, 0).to_string());
+    }
+    probe_from_the_network(&binds);
+}
+
+/// Linux gives such a socket a port on all addresses.
+#[test]
+fn the_network_cannot_reach_a_listener_that_was_not_bound() {
+    let mut how = vec!["listen".to_string()];
+    if has_ipv6() {
+        how.push("listen6".into());
+    }
+    probe_from_the_network(&how);
+}
+
+/// Run `exposed` with `how`, and try to connect to what it opens by every
+/// address of this machine that the network may use.
+fn probe_from_the_network(how: &[String]) {
+    if addresses_of_this_machine().is_empty() {
+        eprintln!("SKIPPED: this machine has no address but loopback");
+    }
+    for mode in modes() {
+        let mut supervisor = Supervisor::new(mode);
+        supervisor.env(ADDRESSES, how.join(","));
+        supervisor.run_beside("exposed", |dir| {
+            let ports: Vec<u16> = serde_json::from_str(&collect(dir, "ports")).unwrap();
+            // Seatbelt does not keep the network out: nothing to see there.
+            let ports = ports.into_iter().filter(|_| cfg!(target_os = "linux"));
+            thread::scope(|scope| {
+                for port in ports {
+                    for own in addresses_of_this_machine() {
+                        let address = SocketAddr::new(own.ip, port);
+                        // Whoever else answers, the sandbox must not.
+                        let probe = move || TcpStream::connect_timeout(&address, TIMEOUT / 30);
+                        scope.spawn(probe);
+                    }
+                }
+            });
+            // Time for the last connection to arrive.
+            thread::sleep(Duration::from_millis(100));
+            post(dir, "probed", "");
+        });
+    }
+}
+
+#[test]
+fn the_resolvers_of_this_machine_stay_out_of_reach() {
+    let name = "example.com";
+    let resolves = (name, 443).to_socket_addrs().is_ok();
+    if !resolves {
+        eprintln!("SKIPPED: {name} cannot be resolved outside the sandbox either");
+    }
+    let mut ports = platform::DNS.map(String::from).to_vec();
+    if has_ipv6() {
+        ports.push("[::1]:53".into());
+    }
+    for mode in modes() {
+        let mut supervisor = Supervisor::new(mode);
+        supervisor.env(BLOCKED, ports.join(","));
+        if resolves {
+            supervisor.env(TARGET, name);
+        }
+        // glibc then asks by TCP, as a loopback connect could.
+        supervisor.env("RES_OPTIONS", "use-vc");
+        supervisor.run_inside("dns");
+    }
+}
+
+/// A development server in a child process, asked by way of `localhost`.
+const WEB_SERVER: &str = r#"
+import re, subprocess, sys, urllib.request
+server = subprocess.Popen(
+    [sys.executable, "-u", "-m", "http.server", "0", "--bind", "127.0.0.1",
+     "--directory", sys.argv[1]],
+    stdout=subprocess.PIPE, text=True)
+try:
+    port = re.search(r" port (\d+) ", server.stdout.readline()).group(1)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    page = opener.open(f"http://localhost:{port}/page", timeout=10)
+    print(page.read().decode(), end="")
+finally:
+    server.kill()
+"#;
+
+#[test]
+fn a_development_server_in_python_works() {
+    let python = Command::new("python3")
+        .args(["-c", "import http.server"])
+        .output();
+    if !python.is_ok_and(|output| output.status.success()) {
+        eprintln!("SKIPPED: no python3 with http.server");
+        return;
+    }
+    for mode in modes() {
+        let supervisor = Supervisor::new(mode);
+        fs::write(supervisor.work_path("page"), "served\n").unwrap();
+        let dir = supervisor.work.0.to_str().unwrap();
+        let output = supervisor.run("/usr/bin/env", &["python3", "-c", WEB_SERVER, dir]);
+        assert_eq!(output.stdout, b"served\n", "{mode:?}: {output:?}");
+        assert!(output.status.success(), "{mode:?}: {output:?}");
+    }
+}
+
+/// Listeners of the host on its loopback, which the sandbox must not reach.
+/// Seatbelt cannot tell them from the sandbox's own: none on macOS.
+fn loopback_services() -> Vec<TcpListener> {
+    if cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let mut ips = vec!["127.0.0.1"];
+    if has_ipv6() {
+        ips.push("::1");
+    }
+    let listen = |ip| TcpListener::bind((ip, 0)).unwrap();
+    let listeners: Vec<_> = ips.into_iter().map(listen).collect();
+    for listener in &listeners {
+        listener.set_nonblocking(true).unwrap();
+    }
+    listeners
+}
+
+/// The addresses of `listeners`, as the variables list them.
+fn listed(listeners: &[TcpListener]) -> String {
+    let addresses = listeners
+        .iter()
+        .map(|l| l.local_addr().unwrap().to_string());
+    addresses.collect::<Vec<_>>().join(",")
+}
+
+/// Nonblocking listeners that nobody may have connected to.
+fn assert_untouched(listeners: &[TcpListener]) {
+    for listener in listeners {
+        let error = listener.accept().expect_err("the sandbox got through");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+}
+
 /// Not a test: the part of the tests above that runs as the target.
 #[test]
 #[ignore = "started by the other tests"]
@@ -569,11 +906,29 @@ fn inside() {
         }
         "transfer" => transfer(port, &var(GREETING)),
         "blocked" => {
-            for address in var(BLOCKED).split(',') {
-                assert_blocked(address.parse().unwrap());
-            }
-            TcpListener::bind("127.0.0.1:0").expect_err("a TCP server");
+            addresses(BLOCKED).into_iter().for_each(assert_blocked);
+            addresses(ADDRESSES).into_iter().for_each(assert_no_udp);
         }
+        "loopback" => loopback(),
+        "family" => family(),
+        "child" => child(),
+        "localhost" => localhost(),
+        "threads" => threads(),
+        "closed-ports" => {
+            let mut closed = addresses(BLOCKED);
+            for ip in loopbacks().into_iter().chain(more_loopbacks()) {
+                let listener = TcpListener::bind((ip, 0)).unwrap();
+                closed.push(listener.local_addr().unwrap());
+                stop_listening(listener);
+            }
+            for address in closed {
+                let error = TcpStream::connect(address).expect_err("nobody listens");
+                let errno = error.raw_os_error();
+                assert_eq!(errno, Some(libc::ECONNREFUSED), "{address}: {error}");
+            }
+        }
+        "exposed" => exposed(Path::new(&var(DIR))),
+        "dns" => dns(),
         "unix" => unix_sockets(Path::new(&var(DIR))),
         "terminal" => terminal(),
         "children" => {
@@ -608,30 +963,49 @@ fn transfer(port: u16, greeting: &str) {
     assert!(received[greeting.len()..] == data, "data was damaged");
 }
 
-/// Refused at once by the kernel, not merely unanswered.
+/// Refused at once by the kernel, not merely unanswered. On this machine's
+/// loopback that may also look like a closed port.
 fn assert_blocked(address: SocketAddr) {
-    let refused = |error: io::Error| {
-        let errno = error.raw_os_error();
-        matches!(
-            errno,
-            Some(libc::EACCES | libc::EPERM | libc::ENETUNREACH | libc::EADDRNOTAVAIL)
-        )
-    };
+    let ip = address.ip().to_canonical();
+    let local = ip.is_loopback() || ip.is_unspecified();
     let error = TcpStream::connect_timeout(&address, Duration::from_secs(5))
         .expect_err(&format!("TCP to {address}"));
-    assert!(refused(error), "TCP to {address}");
+    let closed = local && error.raw_os_error() == Some(libc::ECONNREFUSED);
+    assert!(closed || refused(&error), "TCP to {address}: {error}");
+    // A private loopback takes the datagram; nobody is there.
+    if !local {
+        assert_no_udp(address);
+    }
+}
+
+fn assert_no_udp(address: SocketAddr) {
     let wildcard = if address.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
     };
-    if address.ip().is_loopback() {
-        return; // A private loopback takes the datagram; nobody is there.
-    }
     let error = UdpSocket::bind(wildcard)
         .and_then(|socket| socket.send_to(b"x", address))
         .expect_err(&format!("UDP to {address}"));
-    assert!(refused(error), "UDP to {address}");
+    assert!(refused(&error), "UDP to {address}: {error}");
+}
+
+/// Whether the sandbox, the empty network or a kernel without IPv6 refused.
+fn refused(error: &io::Error) -> bool {
+    let errno = error.raw_os_error();
+    match cfg!(target_os = "macos") {
+        true => errno == Some(libc::EPERM),
+        false => matches!(
+            errno,
+            Some(
+                libc::EACCES
+                    | libc::EPERM
+                    | libc::ENETUNREACH
+                    | libc::EADDRNOTAVAIL
+                    | libc::EAFNOSUPPORT
+            )
+        ),
+    }
 }
 
 fn unix_sockets(dir: &Path) {
@@ -682,6 +1056,275 @@ fn unix_sockets(dir: &Path) {
         std::env::set_current_dir(socket.parent().unwrap()).unwrap();
         let relative = Path::new(socket.file_name().unwrap());
         UnixStream::connect(relative).expect_err("a resolver by relative path");
+    }
+}
+
+fn ipv6() -> bool {
+    std::env::var(IPV6).is_ok_and(|value| value == "1")
+}
+
+/// `127.0.0.1` and, where the machine has it, `::1`.
+fn loopbacks() -> Vec<IpAddr> {
+    let mut list = vec![Ipv4Addr::LOCALHOST.into()];
+    if ipv6() {
+        list.push(Ipv6Addr::LOCALHOST.into());
+    }
+    list
+}
+
+/// What Linux also counts as loopback: the rest of 127.0.0.0/8, and the
+/// mapped form.
+fn more_loopbacks() -> Vec<IpAddr> {
+    let mut list = Vec::new();
+    if cfg!(target_os = "linux") {
+        list.push(Ipv4Addr::new(127, 0, 0, 2).into());
+        if ipv6() {
+            list.push(Ipv4Addr::LOCALHOST.to_ipv6_mapped().into());
+        }
+    }
+    list
+}
+
+/// The socket addresses listed in the variable `name`.
+fn addresses(name: &str) -> Vec<SocketAddr> {
+    let list = std::env::var(name).unwrap_or_default();
+    let list = list.split(',').filter(|address| !address.is_empty());
+    list.map(|address| address.parse().unwrap()).collect()
+}
+
+/// Not just closed: until a child that another test has just forked executes
+/// its program, it holds every descriptor that its parent had then, also the
+/// copy of Linux's broker, which runs in the test process. macOS has none, and
+/// refuses this with ENOTCONN.
+fn stop_listening(listener: TcpListener) {
+    // SAFETY: scalar arguments on an open socket.
+    unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+}
+
+fn ask(mut stream: &TcpStream) {
+    stream.write_all(b"ping\n").unwrap();
+    expect(stream, b"pong\n");
+}
+
+fn answer(mut stream: &TcpStream) {
+    expect(stream, b"ping\n");
+    stream.write_all(b"pong\n").unwrap();
+}
+
+fn expect(mut stream: &TcpStream, expected: &[u8]) {
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut received = vec![0; expected.len()];
+    stream.read_exact(&mut received).unwrap();
+    assert_eq!(received, expected);
+}
+
+/// Bytes both ways between the two ends of one connection.
+fn round_trip(client: &TcpStream, server: &TcpStream) {
+    thread::scope(|scope| {
+        scope.spawn(|| answer(server));
+        ask(client);
+    });
+}
+
+/// On each loopback address, to a port of its choice and to a given one;
+/// connected with and without blocking.
+fn loopback() {
+    for ip in loopbacks().into_iter().chain(more_loopbacks()) {
+        let bind = |port| TcpListener::bind((ip, port)).unwrap_or_else(|e| panic!("{ip}: {e}"));
+        // Another process may take the port between the two binds.
+        let given = (0..100).find_map(|_| {
+            let port = bind(0).local_addr().unwrap().port();
+            TcpListener::bind((ip, port)).ok()
+        });
+        let given = given.unwrap_or_else(|| panic!("{ip}: no port stays free"));
+        for listener in [bind(0), given] {
+            let address = listener.local_addr().unwrap();
+            assert!(address.ip() == ip && address.port() != 0, "{address}");
+            // The second connects without blocking and waits with poll.
+            let connects: [fn(SocketAddr) -> io::Result<TcpStream>; 2] =
+                [TcpStream::connect, |address| {
+                    TcpStream::connect_timeout(&address, TIMEOUT)
+                }];
+            for connect in connects {
+                let client = connect(address).unwrap_or_else(|e| panic!("{address}: {e}"));
+                let (server, peer) = listener.accept().unwrap();
+                assert_eq!(peer, client.local_addr().unwrap());
+                round_trip(&client, &server);
+            }
+        }
+    }
+}
+
+/// Parent and child each listen, and each connects to the other.
+fn family() {
+    let listen = |ip| TcpListener::bind((ip, 0)).unwrap();
+    let listeners: Vec<_> = loopbacks().into_iter().map(listen).collect();
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(INSIDE)
+        .env(ROLE, "child")
+        .env(ADDRESSES, listed(&listeners))
+        .spawn()
+        .unwrap();
+    for listener in &listeners {
+        let (stream, _) = listener.accept().unwrap();
+        let mut address = String::new();
+        BufReader::new(&stream).read_line(&mut address).unwrap();
+        ask(&TcpStream::connect(address.trim()).unwrap());
+        (&stream).write_all(b"done\n").unwrap();
+    }
+    assert!(child.wait().unwrap().success());
+}
+
+fn child() {
+    for address in addresses(ADDRESSES) {
+        let listener = TcpListener::bind((address.ip(), 0)).unwrap();
+        let mut parent = TcpStream::connect(address).unwrap();
+        writeln!(parent, "{}", listener.local_addr().unwrap()).unwrap();
+        answer(&listener.accept().unwrap().0);
+        expect(&parent, b"done\n");
+    }
+}
+
+/// The loopback address without the listener refuses like a closed port, so
+/// that clients go on to the other one.
+fn localhost() {
+    let names = ("localhost", 0).to_socket_addrs().unwrap();
+    let names: Vec<_> = names.map(|address| address.ip()).collect();
+    let loopback = names.iter().all(IpAddr::is_loopback);
+    assert!(loopback && !names.is_empty(), "{names:?}");
+    for ip in loopbacks() {
+        let listener = TcpListener::bind((ip, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for other in loopbacks().into_iter().filter(|other| *other != ip) {
+            let error = TcpStream::connect((other, port)).expect_err("nobody listens");
+            let errno = error.raw_os_error();
+            assert_eq!(errno, Some(libc::ECONNREFUSED), "{other}, {port}: {error}");
+        }
+        if !names.contains(&ip) {
+            eprintln!("SKIPPED: localhost is not {ip} on this machine");
+            continue;
+        }
+        let client = TcpStream::connect(("localhost", port)).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        round_trip(&client, &server);
+    }
+}
+
+fn threads() {
+    let ips = loopbacks();
+    thread::scope(|scope| {
+        for first in 0..8 {
+            let ips = &ips;
+            scope.spawn(move || {
+                for round in 0..25 {
+                    let ip = ips[(first + round) % ips.len()];
+                    let listener = TcpListener::bind((ip, 0)).unwrap();
+                    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                    round_trip(&client, &listener.accept().unwrap().0);
+                }
+            });
+        }
+    });
+}
+
+/// Listen as `ADDRESSES` says, and wait while the outside connects by the
+/// network. In Linux host mode each must be refused, or, without `bind`, kept
+/// on loopback. Seatbelt cannot keep the network out, so on macOS the target
+/// may listen everywhere instead (see README).
+fn exposed(dir: &Path) {
+    let mode = std::env::var(MODE).unwrap();
+    let (mut listeners, mut wrong) = (Vec::new(), Vec::new());
+    for how in std::env::var(ADDRESSES).unwrap().split(',') {
+        let listener = match how {
+            "listen" => listen_unbound(libc::AF_INET),
+            "listen6" => listen_unbound(libc::AF_INET6),
+            address => TcpListener::bind(address.parse::<SocketAddr>().unwrap()),
+        };
+        let outcome = match &listener {
+            Ok(listener) => format!("{how}: listens on {}", listener.local_addr().unwrap()),
+            Err(error) => format!("{how}: {error}"),
+        };
+        let errno = listener.as_ref().err().and_then(io::Error::raw_os_error);
+        let expected = match (mode.as_str(), &listener) {
+            ("Host", Ok(listener)) => {
+                let ip = listener.local_addr().unwrap().ip().to_canonical();
+                how.starts_with("listen") && ip.is_loopback()
+            }
+            ("Host", Err(_)) => errno == Some(libc::EACCES),
+            // macOS 27 refused the mapped ones; they lead nowhere else either.
+            ("Seatbelt", _) => {
+                let mapped = how
+                    .parse::<SocketAddr>()
+                    .is_ok_and(|a| a.ip() != a.ip().to_canonical());
+                mapped || errno != Some(libc::EPERM)
+            }
+            _ => true,
+        };
+        if !expected {
+            wrong.push(outcome);
+        }
+        listeners.extend(listener);
+    }
+    let ports: Vec<_> = listeners
+        .iter()
+        .map(|l| l.local_addr().unwrap().port())
+        .collect();
+    post(dir, "ports", &serde_json::to_string(&ports).unwrap());
+    collect(dir, "probed");
+    for listener in &listeners {
+        listener.set_nonblocking(true).unwrap();
+    }
+    if mode != "Seatbelt" {
+        assert_untouched(&listeners);
+    }
+    assert_eq!(wrong, [""; 0]);
+}
+
+/// A TCP socket that listens without having been bound.
+fn listen_unbound(family: i32) -> io::Result<TcpListener> {
+    // SAFETY: scalar arguments; the descriptor has no other owner.
+    unsafe {
+        let fd = libc::socket(family, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let listener = TcpListener::from_raw_fd(fd);
+        match libc::listen(fd, 8) {
+            0 => Ok(listener),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+/// A DNS query for the A record of example.com.
+const QUERY: &[u8; 29] = b"\x12\x34\x01\x00\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01";
+
+/// Neither TCP nor UDP to a resolver's port, and no name resolved.
+fn dns() {
+    for address in addresses(BLOCKED) {
+        let error = TcpStream::connect_timeout(&address, Duration::from_secs(5))
+            .expect_err(&format!("TCP to {address}"));
+        let errno = error.raw_os_error();
+        // On macOS a closed port lets in whatever listens there later.
+        let closed = errno == Some(libc::ECONNREFUSED) && cfg!(target_os = "linux");
+        let denied = matches!(errno, Some(libc::EACCES | libc::EPERM));
+        assert!(denied || closed, "TCP to {address}: {error}");
+        let wildcard = if address.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        let answer = UdpSocket::bind(wildcard).and_then(|socket| {
+            socket.set_read_timeout(Some(Duration::from_secs(1)))?;
+            socket.connect(address)?;
+            socket.send(QUERY)?;
+            socket.recv(&mut [0; 512])
+        });
+        assert!(answer.is_err(), "UDP to {address}");
+    }
+    if let Ok(name) = std::env::var(TARGET) {
+        let found = (name.as_str(), 443).to_socket_addrs();
+        assert!(found.is_err(), "{name} was resolved: {found:?}");
     }
 }
 
@@ -744,6 +1387,9 @@ mod linux {
         "/run/avahi-daemon/socket",
         "/run/nscd/socket",
     ];
+    /// Where systemd-resolved listens, and where a resolver usually does; `[::1]:53`
+    /// is added with IPv6.
+    pub const DNS: [&str; 3] = ["127.0.0.53:53", "127.0.0.54:53", "127.0.0.1:53"];
     /// Of a denied executable that a shell tries to run: that of `false`.
     pub const BLOCKED_EXIT: i32 = 1;
     /// What the target leaves in a temp dir with a `config.yaml`.
@@ -889,8 +1535,31 @@ mod linux {
             "race-addresses" | "race-families" | "race-descriptors" => {
                 race(role, port, lan(), &dir)
             }
+            "race-bind" => race_bind(),
+            "race-loopback" => race_loopback(addresses(BLOCKED)[0]),
+            "namespace" => {
+                let mut ips = vec![
+                    Ipv4Addr::UNSPECIFIED.into(),
+                    Ipv4Addr::new(127, 0, 0, 2).into(),
+                ];
+                if ipv6() {
+                    ips.push(IpAddr::from(Ipv6Addr::UNSPECIFIED));
+                }
+                for ip in ips {
+                    let listener = TcpListener::bind((ip, 0)).unwrap();
+                    let mut address = listener.local_addr().unwrap();
+                    if ip.is_unspecified() {
+                        address.set_ip(loopbacks()[usize::from(ip.is_ipv6())]);
+                    }
+                    let client = TcpStream::connect(address).unwrap();
+                    round_trip(&client, &listener.accept().unwrap().0);
+                }
+            }
+            "ownership" => ownership(&dir),
+            "beside-the-proxy" => beside_the_proxy(port, &var(GREETING)),
             "special-sockets" => special_sockets(&dir),
-            "signals" => connect_under_signals(port, &dir),
+            "signals" => connect_under_signals(port, &dir, false),
+            "bind-signals" => connect_under_signals(port, &dir, true),
             "interrupted" => interrupt_blocked_connects(&dir),
             "abandoned" => abandon_connects(&dir),
             "connect-many" => {
@@ -1019,6 +1688,89 @@ mod linux {
             supervisor.run_inside(role);
             let error = listener.accept().expect_err("the sandbox got through");
             assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        }
+    }
+
+    #[test]
+    fn swapping_a_loopback_address_does_not_get_past_the_broker() {
+        if !has(Mode::Host) {
+            return;
+        }
+        let mut supervisor = Supervisor::new(Mode::Host);
+        let mut others = vec!["0.0.0.0:0".to_string()];
+        if let Some(lan) = lan_address() {
+            others.push(SocketAddr::new(lan, 0).to_string());
+        }
+        if has_ipv6() {
+            others.push("[::]:0".into());
+        }
+        supervisor.env(ADDRESSES, others.join(","));
+        supervisor.run_inside("race-bind");
+        let services = loopback_services();
+        supervisor.env(BLOCKED, services[0].local_addr().unwrap().to_string());
+        supervisor.run_inside("race-loopback");
+        assert_untouched(&services);
+    }
+
+    /// The network is empty: no port rules, and no host services.
+    #[test]
+    fn namespace_mode_allows_every_bind() {
+        if !has(Mode::Namespaces) {
+            return;
+        }
+        Supervisor::new(Mode::Namespaces).run_inside("namespace");
+    }
+
+    /// Only `127.0.0.1` is the proxy, not every loopback address on its port.
+    #[test]
+    fn the_proxys_port_number_elsewhere_on_loopback_is_the_sandboxs() {
+        for mode in modes() {
+            // That port number has to be free on those addresses.
+            let mut supervisor = loop {
+                let supervisor = Supervisor::new(mode);
+                let port = supervisor.plan.port;
+                let free = |ip| TcpListener::bind((ip, port)).is_ok();
+                if free("127.0.0.2") && (!has_ipv6() || free("::1")) {
+                    break supervisor;
+                }
+            };
+            supervisor.run_inside("beside-the-proxy");
+        }
+    }
+
+    #[test]
+    fn only_listeners_of_the_sandbox_count_as_its_own() {
+        for mode in modes() {
+            let mut supervisor = Supervisor::new(mode);
+            // On other loopback addresses, the port that the sandbox will use.
+            let mut others = loop {
+                let first = TcpListener::bind("127.0.0.2:0").unwrap();
+                let port = first.local_addr().unwrap().port();
+                if TcpListener::bind(("127.0.0.1", port)).is_err() {
+                    continue;
+                }
+                if !has_ipv6() {
+                    break vec![first];
+                }
+                if let Ok(second) = TcpListener::bind(("::1", port)) {
+                    break vec![first, second];
+                }
+            };
+            supervisor.env(BLOCKED, listed(&others));
+            let group = reuse_port_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+            supervisor.env(ADDRESSES, group.local_addr().unwrap().to_string());
+            others.push(group);
+            for listener in &others {
+                listener.set_nonblocking(true).unwrap();
+            }
+            supervisor.run_beside("ownership", |dir| {
+                let taken = TcpListener::bind(collect(dir, "closed").as_str()).unwrap();
+                taken.set_nonblocking(true).unwrap();
+                post(dir, "taken", "");
+                collect(dir, "tried");
+                assert_untouched(&[taken]);
+            });
+            assert_untouched(&others);
         }
     }
 
@@ -1246,8 +1998,11 @@ mod linux {
             if let Some(address @ IpAddr::V4(_)) = lan_address() {
                 blocked.push(SocketAddr::new(address, supervisor.plan.port).to_string());
             }
+            let services = loopback_services();
+            blocked.push(services[0].local_addr().unwrap().to_string());
             supervisor.env(BLOCKED, blocked.join(","));
             supervisor.run_inside("fast-open");
+            assert_untouched(&services);
         }
     }
 
@@ -1399,6 +2154,19 @@ mod linux {
         supervisor.env(BLOCKED, "1.1.1.1:443");
         supervisor.run_inside("fast-open");
         supervisor.run_inside("blocked");
+    }
+
+    #[test]
+    fn an_older_kernel_lets_loopback_tcp_work() {
+        if !has(Mode::Host) {
+            return;
+        }
+        let mut supervisor = Supervisor::new(Mode::Host);
+        let flag = libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV;
+        supervisor.broken_syscall = Some((libc::SYS_seccomp, flag));
+        supervisor.broken_errno = libc::EINVAL;
+        supervisor.run_inside("loopback");
+        supervisor.run_inside("family");
     }
 
     #[test]
@@ -1635,6 +2403,18 @@ mod linux {
     }
 
     #[test]
+    fn signals_do_not_disturb_binds() {
+        if !has(Mode::Host) {
+            return;
+        }
+        if !nono::detect_abi().unwrap().has_network() {
+            eprintln!("SKIPPED: this kernel may be too old");
+            return;
+        }
+        Supervisor::new(Mode::Host).run_inside("bind-signals");
+    }
+
+    #[test]
     fn a_blocked_connect_can_be_interrupted() {
         for mode in modes() {
             Supervisor::new(mode).run_inside("interrupted");
@@ -1682,6 +2462,232 @@ mod linux {
         }
     }
 
+    /// 0 or the errno.
+    fn bind(socket: &impl AsRawFd, address: &[u8]) -> i32 {
+        let length = address.len() as libc::socklen_t;
+        // SAFETY: pointer and length describe a live buffer.
+        match unsafe { libc::bind(socket.as_raw_fd(), address.as_ptr().cast(), length) } {
+            0 => 0,
+            _ => io::Error::last_os_error().raw_os_error().unwrap(),
+        }
+    }
+
+    /// A `sockaddr_in` or `sockaddr_in6`.
+    fn sockaddr_bytes(address: SocketAddr) -> Vec<u8> {
+        let mut raw = Vec::new();
+        match address {
+            SocketAddr::V4(address) => {
+                raw.extend((libc::AF_INET as u16).to_ne_bytes());
+                raw.extend(address.port().to_be_bytes());
+                raw.extend(address.ip().octets());
+                raw.extend([0; 8]);
+            }
+            SocketAddr::V6(address) => {
+                raw.extend((libc::AF_INET6 as u16).to_ne_bytes());
+                raw.extend(address.port().to_be_bytes());
+                raw.extend(address.flowinfo().to_be_bytes());
+                raw.extend(address.ip().octets());
+                raw.extend(address.scope_id().to_ne_bytes());
+            }
+        }
+        raw
+    }
+
+    fn tcp_socket_for(address: SocketAddr) -> TcpStream {
+        let family = match address {
+            SocketAddr::V4(_) => libc::AF_INET,
+            SocketAddr::V6(_) => libc::AF_INET6,
+        };
+        // SAFETY: scalar arguments; the result is checked and has no other owner.
+        unsafe {
+            let fd = libc::socket(family, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+            assert!(fd >= 0, "{}", io::Error::last_os_error());
+            TcpStream::from_raw_fd(fd)
+        }
+    }
+
+    /// A listener that another one of the same user may join.
+    fn reuse_port_listener(address: SocketAddr) -> io::Result<TcpListener> {
+        let socket = tcp_socket_for(address);
+        let (fd, raw, on) = (socket.as_raw_fd(), sockaddr_bytes(address), 1);
+        let size = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: pointers and lengths describe live locals.
+        let failed = unsafe {
+            let option = (&raw const on).cast();
+            libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, option, size) != 0
+                || libc::bind(fd, raw.as_ptr().cast(), raw.len() as libc::socklen_t) != 0
+                || libc::listen(fd, 128) != 0
+        };
+        match failed {
+            true => Err(io::Error::last_os_error()),
+            false => Ok(TcpListener::from(std::os::fd::OwnedFd::from(socket))),
+        }
+    }
+
+    /// Call `call` again and again with an address that another thread keeps
+    /// changing between the two. `call` says whether it worked, or what it
+    /// reached that it must not. Returns how often it worked.
+    fn swapping(
+        addresses: [SocketAddr; 2],
+        call: impl Fn(*const libc::sockaddr, libc::socklen_t) -> Result<bool, SocketAddr>,
+    ) -> usize {
+        const ATTEMPTS: usize = 1500;
+        let length = sockaddr_bytes(addresses[0]).len() as libc::socklen_t;
+        let [harmless, other] = addresses.map(|address| {
+            let mut bytes = sockaddr_bytes(address);
+            bytes.resize(32, 0);
+            let words = bytes
+                .chunks(8)
+                .map(|word| u64::from_ne_bytes(word.try_into().unwrap()));
+            <[u64; 4]>::try_from(words.collect::<Vec<_>>()).unwrap()
+        });
+        let memory = harmless.map(AtomicU64::new);
+        let done = AtomicBool::new(false);
+        let (worked, reached) = thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    for words in [harmless, other] {
+                        for (word, value) in memory.iter().zip(words) {
+                            word.store(value, Ordering::Relaxed);
+                        }
+                        for _ in 0..50 {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+            });
+            let mut worked = 0;
+            let mut reached = None;
+            for _ in 0..ATTEMPTS {
+                match call(memory.as_ptr().cast(), length) {
+                    Ok(true) => worked += 1,
+                    Ok(false) => {}
+                    Err(address) => {
+                        reached = Some(address);
+                        break;
+                    }
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            (worked, reached)
+        });
+        assert_eq!(reached, None, "instead of {}", addresses[0]);
+        worked
+    }
+
+    /// Bind to loopback, while the address changes to each in `ADDRESSES`.
+    fn race_bind() {
+        for other in addresses(ADDRESSES) {
+            let harmless = SocketAddr::new(loopbacks()[usize::from(other.is_ipv6())], 0);
+            let worked = swapping([harmless, other], |address, length| {
+                let socket = tcp_socket_for(harmless);
+                // SAFETY: the address is live and as long as stated.
+                unsafe { libc::bind(socket.as_raw_fd(), address, length) };
+                let bound = socket.local_addr().unwrap();
+                match bound.port() {
+                    0 => Ok(false),
+                    _ if bound.ip() == harmless.ip() => Ok(true),
+                    _ => Err(bound),
+                }
+            });
+            assert!(worked > 0, "never bound to {harmless}");
+        }
+    }
+
+    /// Connect to a listener of the sandbox, while the address changes to that
+    /// of `host`'s.
+    fn race_loopback(host: SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let own = listener.local_addr().unwrap();
+        thread::spawn(move || listener.incoming().for_each(drop));
+        let worked = swapping([own, host], |address, length| {
+            let socket = tcp_socket(0);
+            // SAFETY: the address is live and as long as stated.
+            unsafe { libc::connect(socket.as_raw_fd(), address, length) };
+            match socket.peer_addr() {
+                Ok(peer) if peer == own => Ok(true),
+                Ok(peer) => Err(peer),
+                Err(_) => Ok(false),
+            }
+        });
+        assert!(worked > 0, "never connected to {own}");
+    }
+
+    /// On the proxy's port number, but not at its address: closed, until the
+    /// sandbox listens there itself.
+    fn beside_the_proxy(port: u16, greeting: &str) {
+        let mut others = vec![SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), port))];
+        if ipv6() {
+            others.push(SocketAddr::from((Ipv6Addr::LOCALHOST, port)));
+        }
+        for address in &others {
+            let error = TcpStream::connect(address).expect_err(&address.to_string());
+            let errno = error.raw_os_error();
+            assert_eq!(errno, Some(libc::ECONNREFUSED), "{address}: {error}");
+        }
+        for address in others {
+            let listener = TcpListener::bind(address).unwrap();
+            let client = TcpStream::connect(address).unwrap();
+            assert_eq!(client.peer_addr().unwrap(), address);
+            let (server, peer) = listener.accept().unwrap();
+            assert_eq!(peer, client.local_addr().unwrap());
+            round_trip(&client, &server);
+        }
+        let mut proxies = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))];
+        if ipv6() {
+            proxies.push(SocketAddr::from((
+                Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+                port,
+            )));
+        }
+        for proxy in proxies {
+            let mut answer = String::new();
+            let mut stream = BufReader::new(TcpStream::connect(proxy).unwrap());
+            stream.read_line(&mut answer).unwrap();
+            assert_eq!(answer, greeting, "{proxy}");
+        }
+    }
+
+    /// Only the sandbox's own listeners are its own, not others on their port,
+    /// in their place later, or in their group.
+    fn ownership(dir: &Path) {
+        let refused = |address: SocketAddr| {
+            let error = TcpStream::connect(address).expect_err(&address.to_string());
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ECONNREFUSED),
+                "{address}: {error}"
+            );
+        };
+        let others = addresses(BLOCKED);
+        let listener = TcpListener::bind(("127.0.0.1", others[0].port())).unwrap();
+        let own = listener.local_addr().unwrap();
+        let client = TcpStream::connect(own).unwrap();
+        round_trip(&client, &listener.accept().unwrap().0);
+        others.into_iter().for_each(refused);
+
+        drop(client);
+        stop_listening(listener);
+        post(dir, "closed", &own.to_string());
+        collect(dir, "taken");
+        refused(own);
+        post(dir, "tried", "");
+
+        let group = addresses(ADDRESSES)[0];
+        let joined = reuse_port_listener(group).unwrap();
+        joined.set_nonblocking(true).unwrap();
+        for _ in 0..20 {
+            match TcpStream::connect(group) {
+                Ok(_client) => {
+                    eventually("the connection arrives here", || joined.accept().is_ok())
+                }
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(libc::ECONNREFUSED), "{error}");
+                }
+            }
+        }
+    }
+
     fn unix_socket() -> UnixStream {
         // SAFETY: scalar arguments; the result is checked and has no other owner.
         unsafe {
@@ -1691,13 +2697,24 @@ mod linux {
         }
     }
 
-    fn connect_under_signals(port: u16, dir: &Path) {
+    /// With `own`, also bind, and connect to a listener of the sandbox.
+    fn connect_under_signals(port: u16, dir: &Path, own: bool) {
         let path = dir.join("busy.sock");
         let listener = UnixListener::bind(&path).unwrap();
         thread::spawn(move || listener.incoming().for_each(drop));
         let proxy = sockaddr(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
         let proxy = [proxy.to_ne_bytes(), [0; 8]].concat();
         let unix = unix_sockaddr(&path);
+        let any_port = sockaddr_bytes("127.0.0.1:0".parse().unwrap());
+        let mine = match own {
+            true => {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let address = listener.local_addr().unwrap();
+                thread::spawn(move || listener.incoming().for_each(drop));
+                sockaddr_bytes(address)
+            }
+            false => proxy.clone(),
+        };
         // SAFETY: cannot fail. As an integer: musl's pointer could not be shared.
         let this = unsafe { libc::pthread_self() } as usize;
         let done = AtomicBool::new(false);
@@ -1724,12 +2741,18 @@ mod linux {
                         result
                     };
                     let (tcp, stream) = (tcp_socket(0), unix_socket());
-                    let connects: [&dyn Fn() -> i32; 2] =
-                        [&|| connect(&tcp, &proxy), &|| connect(&stream, &unix)];
-                    for (kind, connect) in connects.into_iter().enumerate() {
-                        let first = again(connect);
+                    let (bound, client) = (tcp_socket(0), tcp_socket(0));
+                    let calls: [(&dyn Fn() -> i32, i32); 4] = [
+                        (&|| connect(&tcp, &proxy), libc::EISCONN),
+                        (&|| connect(&stream, &unix), libc::EISCONN),
+                        (&|| bind(&bound, &any_port), libc::EINVAL),
+                        (&|| connect(&client, &mine), libc::EISCONN),
+                    ];
+                    let calls = &calls[..if own { 4 } else { 2 }];
+                    for (kind, (call, repeated)) in calls.iter().enumerate() {
+                        let first = again(*call);
                         assert_eq!(first, 0, "{kind}, {flags:#x}, attempt {attempt}");
-                        assert_eq!(again(connect), libc::EISCONN, "{kind}: not the first");
+                        assert_eq!(again(*call), *repeated, "{kind}: not the first");
                     }
                 }
             }
@@ -1854,6 +2877,7 @@ mod linux {
             let refused = match error.raw_os_error() {
                 Some(libc::EOPNOTSUPP) => true,
                 Some(libc::EACCES | libc::EPERM | libc::ENETUNREACH) => !trapped,
+                Some(libc::ECONNREFUSED) => address.ip().is_loopback(),
                 _ => false,
             };
             assert!(sent == -1 && refused, "{call} to {address}: {error}");
@@ -1969,9 +2993,12 @@ mod linux {
         assert!(connected(&stream, Duration::from_secs(10)));
         stream.set_nonblocking(false).unwrap();
 
-        let mapped = format!("[::ffff:127.0.0.1]:{port}").parse().unwrap();
-        let mapped = TcpStream::connect_timeout(&mapped, Duration::from_secs(10)).unwrap();
-        for mut stream in [stream, mapped] {
+        let mut streams = vec![stream];
+        if ipv6() {
+            let mapped = format!("[::ffff:127.0.0.1]:{port}").parse().unwrap();
+            streams.push(TcpStream::connect_timeout(&mapped, Duration::from_secs(10)).unwrap());
+        }
+        for mut stream in streams {
             let mut received = vec![0; greeting.len()];
             stream.read_exact(&mut received).unwrap();
             assert_eq!(received, greeting.as_bytes());
@@ -2050,11 +3077,12 @@ mod macos {
     use super::*;
 
     pub const RESOLVERS: [&str; 1] = ["/var/run/mDNSResponder"];
+    /// The port of resolvers on the loopback; `[::1]:53` is added with IPv6.
+    pub const DNS: [&str; 1] = ["127.0.0.1:53"];
     /// Of a denied executable that a shell tries to run: not executable.
     pub const BLOCKED_EXIT: i32 = 126;
     /// What the target leaves in a temp dir with a `config.yaml`.
     pub const TEMP_DIR_WITH_CONFIG: [&str; 1] = ["config.yaml"];
-    const TARGET: &str = "PX_TEST_TARGET";
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub enum Mode {
@@ -2101,37 +3129,73 @@ mod macos {
             .collect()
     }
 
-    pub fn inside(role: &str, _port: u16) {
+    pub fn inside(role: &str, port: u16) {
         match role {
             "operations" => assert_eq!(
                 denied_operations(),
                 ["job-creation", "lsopen", "appleevent-send"]
             ),
-            "resolve" => {
-                let name = std::env::var(TARGET).unwrap();
-                let found = std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), 443));
-                assert!(found.is_err(), "{name} was resolved");
+            "port-53" => {
+                for address in addresses(BLOCKED) {
+                    let error = TcpStream::connect(address).expect_err(&address.to_string());
+                    assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{address}");
+                    assert_no_udp(address);
+                }
+                let proxy = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+                for address in addresses(ADDRESSES).into_iter().chain([proxy]) {
+                    if let Err(error) = TcpStream::connect(address) {
+                        let errno = error.raw_os_error();
+                        assert_eq!(errno, Some(libc::ECONNREFUSED), "{address}: {error}");
+                    }
+                }
             }
             _ => panic!("unknown role {role}"),
         }
+    }
+
+    /// Of an allow and a deny that both name a host and port, which one wins
+    /// depends on the ports and on what else is in the profile.
+    #[test]
+    fn port_53_is_closed_in_every_profile() {
+        // Without root, a server can listen there on all addresses only.
+        let server = TcpListener::bind("0.0.0.0:53");
+        if let Err(error) = &server {
+            eprintln!("SKIPPED for a listener on port 53: {error}");
+        }
+        let server: Vec<_> = server.into_iter().collect();
+        for listener in &server {
+            listener.set_nonblocking(true).unwrap();
+        }
+        let mut ips: Vec<IpAddr> = vec![Ipv4Addr::LOCALHOST.into()];
+        ips.extend(lan_address());
+        if has_ipv6() {
+            let mapped = ips.iter().map(|ip| ip.to_canonical()).map(|ip| match ip {
+                IpAddr::V4(ip) => IpAddr::from(ip.to_ipv6_mapped()),
+                ip => ip,
+            });
+            ips = ips.iter().copied().chain(mapped).collect();
+            ips.push(Ipv6Addr::LOCALHOST.into());
+        }
+        let denied: Vec<_> = ips.iter().map(|ip| SocketAddr::new(*ip, 53)).collect();
+        let programs = ["/usr/bin/true", "/usr/bin/false", "/bin/ls", "/bin/cat"];
+        for port in [1, 52, 54, 7890, 65535] {
+            for count in [0, 1, programs.len()] {
+                let mut supervisor = Supervisor::with_proxy(Mode::Seatbelt, port);
+                supervisor.plan.deny_executables =
+                    programs[..count].iter().map(|p| p.to_string()).collect();
+                let denied = denied.iter().map(SocketAddr::to_string);
+                supervisor.env(BLOCKED, denied.collect::<Vec<_>>().join(","));
+                supervisor.env(ADDRESSES, "127.0.0.1:52,127.0.0.1:54");
+                supervisor.run_inside("port-53");
+            }
+        }
+        assert_untouched(&server);
     }
 
     #[test]
     fn nothing_can_be_started_through_the_system() {
         assert_eq!(denied_operations(), [""; 0], "outside the sandbox");
         Supervisor::new(Mode::Seatbelt).run_inside("operations");
-    }
-
-    #[test]
-    fn names_are_not_resolved_locally() {
-        let name = "example.com";
-        if std::net::ToSocketAddrs::to_socket_addrs(&(name, 443)).is_err() {
-            eprintln!("SKIPPED: {name} cannot be resolved outside the sandbox either");
-            return;
-        }
-        let mut supervisor = Supervisor::new(Mode::Seatbelt);
-        supervisor.env(TARGET, name);
-        supervisor.run_inside("resolve");
     }
 
     /// Removed also if an assertion fails: launchd would restart it forever.

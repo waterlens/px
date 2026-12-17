@@ -20,7 +20,7 @@ pub const CONFIG_ENV: &str = "PX_CONFIG";
 pub const NODE_ENV: &str = "PX_NODE";
 pub const URL_ENV: &str = "PX_URL";
 pub const VERBOSE_ENV: &str = "PX_VERBOSE";
-/// The only address mihomo listens on and the only one the sandbox may reach.
+/// Where mihomo listens, and where the target is told to find it.
 pub const LISTEN_HOST: &str = "127.0.0.1";
 
 /// An error that also fixes the process exit code (2 usage, 126 not
@@ -190,7 +190,7 @@ pub struct Invocation {
 }
 
 /// Everything `__enter-sandbox` needs, written as JSON to `<temp_dir>/plan.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Plan {
     /// Port mihomo listens on; also the port bound inside the Linux netns.
     pub port: u16,

@@ -687,11 +687,25 @@ mod tests {
         fs::create_dir_all(dir.0.join("px/ssh")).unwrap();
         let config = dir.0.join("it's.conf");
         let bin = wrappers(&dir.0.join("px"), &config, OsStr::new(&path)).unwrap();
+        // A child that another test has just forked keeps the scripts open for
+        // writing until it executes; running one fails with ETXTBSY meanwhile.
         let run = |name: &str| {
-            let output = Command::new(bin.join(name))
-                .args(["-F", "mine", "host", "it's"])
-                .output();
-            String::from_utf8(output.unwrap().stdout).unwrap()
+            for _ in 0..500 {
+                let output = Command::new(bin.join(name))
+                    .args(["-F", "mine", "host", "it's"])
+                    .output();
+                let busy = match &output {
+                    Err(error) => error.raw_os_error() == Some(libc::ETXTBSY),
+                    Ok(output) => {
+                        String::from_utf8_lossy(&output.stderr).contains("Text file busy")
+                    }
+                };
+                if !busy {
+                    return String::from_utf8(output.unwrap().stdout).unwrap();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("{name} stays busy");
         };
         let config = config.display();
         assert_eq!(

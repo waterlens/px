@@ -29,6 +29,11 @@ pub fn run(invocation: Invocation, loaded: LoadedConfig) -> Result<Outcome> {
 }
 
 fn supervise(invocation: &Invocation, loaded: &LoadedConfig, signals: &Signals) -> Result<Outcome> {
+    #[cfg(target_os = "macos")]
+    anyhow::ensure!(
+        !in_a_sandbox(),
+        "cannot run inside a sandbox: macOS gives a process only one"
+    );
     let config = &loaded.config;
     let program = cli::resolve_program(invocation)?;
     let link = node::select(invocation, config, &|name| std::env::var_os(name))?;
@@ -92,6 +97,18 @@ fn supervise(invocation: &Invocation, loaded: &LoadedConfig, signals: &Signals) 
     }
     util::verbose(format_args!("started {} (pid {child})", program.display()));
     watch(child, &mut mihomo, signals)
+}
+
+/// If so, neither mihomo nor the target could get a profile of its own.
+#[cfg(target_os = "macos")]
+fn in_a_sandbox() -> bool {
+    unsafe extern "C" {
+        /// Not in any header, but exported for as long as there has been a sandbox.
+        fn sandbox_check(pid: libc::pid_t, operation: *const libc::c_char, filter: i32, ...)
+        -> i32;
+    }
+    // SAFETY: without an operation it only asks whether there is a profile.
+    unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) == 1 }
 }
 
 /// Wait for the target while passing on signals, stops and continues.

@@ -4,7 +4,7 @@
 default_node = "node_a"
 mihomo_template = "mihomo.yaml.tmpl" # 相对本文件所在目录或绝对路径；未配置或文件不存在时用内置模板
 scheme = "http"                      # "http" | "socks5h" | "socks5"（socks5 按 socks5h 处理，避免本地 DNS 泄漏）
-no_proxy = "localhost,127.0.0.1,::1" # 私网与回环地址交给 mihomo 规则拒绝，不必列出
+no_proxy = "localhost,127.0.0.1,::1" # 回环地址须保留，本机服务才能直连；私网地址交给 mihomo 规则拒绝，不必列出
 target_env_vars = ["PX_TARGET"]      # 直接运行 px 且没有 `-- <命令>` 时，依次从这些环境变量读取目标名
 linux_namespaces = true              # Linux：是否启用非特权 user/net/uts/mnt 命名空间加固
 allow_tailscale = true               # 经 mihomo 直连本机所在的 Tailscale 网络（100.64.0.0/10、fd7a:115c:a1e0::/48、MagicDNS 的 .ts.net 域名）；no_proxy 中与之重叠的条目会被去掉。不用 Tailscale 可关闭

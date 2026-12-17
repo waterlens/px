@@ -138,16 +138,8 @@ mod tests {
         // SAFETY: cannot fail.
         let uid = unsafe { libc::getuid() };
         let plan = Plan {
-            port: 1,
-            proxy_url: String::new(),
-            no_proxy: String::new(),
-            env: Default::default(),
-            target_env: BTreeMap::new(),
-            allow_tailscale: false,
-            allow_ssh: false,
-            deny_executables: Vec::new(),
             mask_paths: vec!["/from/config".into()],
-            linux: None,
+            ..Plan::default()
         };
         let expected = [
             format!("/run/user/{uid}/systemd"),

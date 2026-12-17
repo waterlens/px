@@ -9,10 +9,12 @@
 //! and mount namespace of their own, with a made-up `/etc/passwd`, `/etc/ssh`
 //! and home directory.
 
+mod common;
+
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::symlink;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -98,8 +100,7 @@ impl Fixture {
             std::env::current_exe().unwrap().display(),
         );
         let path = self.dir.join("bin").join(name);
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_program(&path, &script, 0o755);
         path
     }
 
@@ -1160,7 +1161,7 @@ mod fake {
     use std::collections::{BTreeMap, BTreeSet};
     use std::ffi::{CStr, CString};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::process::CommandExt;
 
     use serde_json::Map;
@@ -1663,16 +1664,22 @@ fn fake_mihomo(record: &Path, args: &str) {
     let dir = Path::new(dir);
     let config = fs::read_to_string(dir.join("config.yaml")).unwrap();
     save(record, "config.yaml", &config);
-    let port = mixed_port(&config);
     // Listening before the control socket exists makes every answer final.
-    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
-    let record = record.to_owned();
-    thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let record = record.clone();
-            thread::spawn(move || play_ssh_server(stream, &record));
+    // Someone else may have taken the port since px chose it: like the real
+    // one, report no port, and px starts again with another.
+    let port = match TcpListener::bind(("127.0.0.1", mixed_port(&config))) {
+        Ok(listener) => {
+            let record = record.to_owned();
+            thread::spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let record = record.clone();
+                    thread::spawn(move || play_ssh_server(stream, &record));
+                }
+            });
+            mixed_port(&config)
         }
-    });
+        Err(_) => 0,
+    };
     let socket = std::env::var("CLASH_OVERRIDE_EXTERNAL_CONTROLLER_UNIX").unwrap();
     for stream in UnixListener::bind(dir.join(socket)).unwrap().incoming() {
         answer(stream.unwrap(), port);

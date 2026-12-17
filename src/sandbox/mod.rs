@@ -106,8 +106,8 @@ fn prepend_path(env: &mut Env, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What both platforms grant: everything except the network, of which only
-/// `127.0.0.1:port` is left.
+/// What both platforms grant: everything except the network, of which nono
+/// leaves `127.0.0.1:port`. Each way of isolating opens loopback TCP its own way.
 fn capabilities(port: u16) -> Result<CapabilitySet> {
     let caps = CapabilitySet::new()
         .allow_path("/", AccessMode::ReadWrite)?
@@ -130,15 +130,8 @@ mod tests {
     fn ssh_is_redirected_without_overriding_git() {
         let mut plan = Plan {
             port: 1234,
-            proxy_url: String::new(),
-            no_proxy: String::new(),
-            env: Default::default(),
-            target_env: BTreeMap::new(),
-            allow_tailscale: false,
             allow_ssh: true,
-            deny_executables: Vec::new(),
-            mask_paths: Vec::new(),
-            linux: None,
+            ..Plan::default()
         };
         for preset in [None, Some("GIT_SSH"), Some("GIT_SSH_COMMAND")] {
             let dir = TempDir::new().unwrap();

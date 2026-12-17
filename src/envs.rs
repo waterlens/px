@@ -159,12 +159,7 @@ mod tests {
             proxy_url: "http://127.0.0.1:23456".into(),
             no_proxy: "localhost".into(),
             env,
-            target_env: BTreeMap::new(),
-            allow_tailscale: false,
-            allow_ssh: false,
-            deny_executables: Vec::new(),
-            mask_paths: Vec::new(),
-            linux: None,
+            ..Plan::default()
         }
     }
 

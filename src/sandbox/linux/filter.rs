@@ -10,9 +10,10 @@ use std::os::fd::{FromRawFd, OwnedFd};
 
 use super::check;
 
-const TRAPPED: [libc::c_long; 5] = [
+const TRAPPED: [libc::c_long; 6] = [
     libc::SYS_connect,
     libc::SYS_bind,
+    libc::SYS_listen,
     libc::SYS_sendto,
     libc::SYS_sendmsg,
     libc::SYS_sendmmsg,

@@ -1,9 +1,13 @@
-//! Seatbelt rules px adds to the profile nono generates. Last match wins;
-//! nono emits `(allow|deny network...` rules after its own network section and
-//! all others after its broad grants.
+//! Seatbelt rules px adds to the profile nono generates. The last match wins,
+//! though not always between an allow and a deny that both name a host and
+//! port: in a small profile it depends on the port numbers. nono emits
+//! `(allow|deny network...` rules after its own network section and all others
+//! after its broad grants.
 //!
-//! To Seatbelt the `localhost:<port>` that nono allows is every address of this
-//! machine, on the proxy's port only. There is no narrower form.
+//! Seatbelt knows no address but `*` and `localhost`, and its `localhost` is
+//! every address of this machine, the wildcards included. So the target may
+//! listen on all of them, and whoever reaches this machine may connect: Seatbelt
+//! does not check the peer of an accepted connection.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -46,6 +50,15 @@ fn rules(dir: &Path, denied: &[Denied]) -> Result<Vec<String>> {
         "(allow network-bind (local unix-socket))",
         r#"(deny network-outbound (path "/private/var/run/mDNSResponder"))"#,
         r#"(deny network-outbound (path "/var/run/mDNSResponder"))"#,
+        // TCP within this machine, which includes the services of others.
+        // mihomo listens on the proxy port only.
+        r#"(allow network-bind (local tcp "localhost:*"))"#,
+        r#"(allow network-inbound (local tcp "localhost:*"))"#,
+        r#"(allow network-outbound (remote tcp "localhost:*"))"#,
+        // A DNS server on any address of this machine. Tested to hold in the
+        // profiles px generates, where the proxy's and the Unix sockets' grants
+        // come first; with neither, it held for some ports only.
+        r#"(deny network-outbound (remote tcp "localhost:53"))"#,
     ]
     .map(String::from)
     .into();
@@ -130,10 +143,29 @@ mod tests {
     fn dns_denies_come_after_the_unix_socket_grant() {
         let rules = rules(Path::new(DIR), &[]).unwrap();
         let position = |needle: &str| rules.iter().rposition(|rule| rule.contains(needle));
-        assert!(position("(allow network-outbound") < position("(deny network-outbound"));
+        let grant = position("(remote unix-socket)").unwrap();
+        assert!(Some(grant) < position("mDNSResponder"));
         // nono takes these for network rules and puts them in the wrong place.
         let network = rules.iter().filter(|rule| rule.contains("network"));
         assert!(!network.into_iter().any(|rule| rule.contains("subpath")));
+    }
+
+    #[test]
+    fn tcp_within_this_machine_is_open_except_for_dns() {
+        let rules = rules(Path::new(DIR), &[]).unwrap();
+        let at = |rule: &str| rules.iter().position(|r| r == rule).expect(rule);
+        at(r#"(allow network-bind (local tcp "localhost:*"))"#);
+        at(r#"(allow network-inbound (local tcp "localhost:*"))"#);
+        let outbound = [
+            "(allow network-outbound (remote unix-socket))",
+            r#"(allow network-outbound (remote tcp "localhost:*"))"#,
+            r#"(deny network-outbound (remote tcp "localhost:53"))"#,
+        ];
+        assert!(outbound.map(at).is_sorted());
+        // `*` would also be every other machine.
+        for rule in &rules {
+            assert!(!rule.contains("udp") && !rule.contains("\"*:"), "{rule}");
+        }
     }
 
     #[test]

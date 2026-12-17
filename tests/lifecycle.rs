@@ -597,8 +597,9 @@ fn the_whole_config_takes_effect() {
                 default_node = "test"
                 mihomo_template = "custom.tmpl"
                 scheme = "socks5"
-                no_proxy = "only.example"
+                no_proxy = "only.example,100.64.0.0/10,.ts.net"
                 linux_namespaces = {namespaces}
+                allow_ssh = false
                 deny_executables = ["forbidden"]
                 [env]
                 keep = ["PATH", "KEPT", "REMOVED_KEPT"]
@@ -683,6 +684,46 @@ fn mask_paths_reach_the_plan() {
     let plan: serde_json::Value = serde_json::from_str(&plan.unwrap()).unwrap();
     let expected = serde_json::json!(["/one", "/nonexistent/two"]);
     assert_eq!(plan["mask_paths"], expected);
+}
+
+/// A target's `allow_tailscale` and `allow_ssh` win over the global ones,
+/// which `px -- <command>` uses.
+#[test]
+fn the_switches_of_a_target_win() {
+    for global in [false, true] {
+        let config = format!(
+            "default_node = \"test\"\nallow_tailscale = {global}\nallow_ssh = {global}\n\
+             [targets.tool]\nbin = \"sleep\"\nprepend_args = [\"0.1\"]\n\
+             allow_tailscale = {target}\nallow_ssh = {target}\n",
+            target = !global
+        );
+        for (via_target, expected) in [(true, !global), (false, global)] {
+            // As above, the plan is not caught every time.
+            let (mihomo_config, plan) = (0..50)
+                .find_map(|_| {
+                    let fixture = Fixture::with_config("catches-the-plan", &config);
+                    let done = if via_target {
+                        let tool = fixture.dir.join("bin/tool");
+                        std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_px"), &tool).unwrap();
+                        Running::new(&mut fixture.command_as(&tool, &[])).finish()
+                    } else {
+                        fixture.run(&["--", "sleep", "0.1"])
+                    };
+                    assert!(done.status.success(), "{done:?}");
+                    Some((fixture.record("config.yaml")?, fixture.record("plan")?))
+                })
+                .unwrap();
+            let plan: serde_json::Value = serde_json::from_str(&plan).unwrap();
+            assert_eq!(plan["allow_tailscale"], expected, "{plan}");
+            assert_eq!(plan["allow_ssh"], expected, "{plan}");
+            for added in [
+                "IP-CIDR,100.64.0.0/10,DIRECT",
+                "'+.ts.net': 100.100.100.100",
+            ] {
+                assert_eq!(mihomo_config.contains(added), expected, "{mihomo_config}");
+            }
+        }
+    }
 }
 
 /// The sandbox of macOS blocks paths without them.

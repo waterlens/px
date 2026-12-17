@@ -4,9 +4,11 @@
 default_node = "node_a"
 mihomo_template = "mihomo.yaml.tmpl" # 相对本文件所在目录或绝对路径；未配置或文件不存在时用内置模板
 scheme = "http"                      # "http" | "socks5h" | "socks5"（socks5 按 socks5h 处理，避免本地 DNS 泄漏）
-no_proxy = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local"
+no_proxy = "localhost,127.0.0.1,::1" # 私网与回环地址交给 mihomo 规则拒绝，不必列出
 target_env_vars = ["PX_TARGET"]      # 直接运行 px 且没有 `-- <命令>` 时，依次从这些环境变量读取目标名
 linux_namespaces = true              # Linux：是否启用非特权 user/net/uts/mnt 命名空间加固
+allow_tailscale = true               # 经 mihomo 直连本机所在的 Tailscale 网络（100.64.0.0/10、fd7a:115c:a1e0::/48、MagicDNS 的 .ts.net 域名）；no_proxy 中与之重叠的条目会被去掉。不用 Tailscale 可关闭
+allow_ssh = true                     # ssh、scp、sftp 和 git 的 SSH 连接自动经过 mihomo，系统与用户的 ssh 配置照常生效
 deny_executables = [                 # 禁止执行的程序（命令名或绝对路径），对所有子孙进程生效；默认为空
   "open", "osascript", "xdg-open", "gio", "sensible-browser"
 ]
@@ -32,3 +34,4 @@ bin = "/usr/local/bin/mytool-real"   # 真实程序的路径，或在 PATH 中�
 node = "node_b"                      # 可选：覆盖 default_node
 prepend_args = ["--no-daemon"]       # 可选：固定放在用户参数之前
 env = { MYTOOL_HOME = "/path" }      # 可选：仅对该目标注入的环境变量
+# allow_tailscale = false            # 可选：覆盖全局的 allow_tailscale，allow_ssh 同理

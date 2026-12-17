@@ -14,20 +14,26 @@ pub trait Duplex: Send + Sync + 'static {
     fn shutdown(&self, how: Shutdown);
 }
 
+/// Copy until the end of `from`. Not `io::copy`: on Linux that splices, and a
+/// splice from a pipe into a socket blocks the other direction until it ends.
+pub fn pump(from: &mut dyn Read, to: &mut dyn Write) -> io::Result<()> {
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        match from.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(n) => to.write_all(&buffer[..n])?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 macro_rules! duplex {
     ($($stream:ty),*) => {$(
         impl Duplex for $stream {
             fn pump_to(&self, to: &mut dyn Write) -> io::Result<()> {
                 let mut from: &$stream = self;
-                let mut buffer = [0u8; 32 * 1024];
-                loop {
-                    match from.read(&mut buffer) {
-                        Ok(0) => return Ok(()),
-                        Ok(n) => to.write_all(&buffer[..n])?,
-                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                        Err(e) => return Err(e),
-                    }
-                }
+                pump(&mut from, to)
             }
             fn writer(&self) -> Box<dyn Write + '_> {
                 Box::new(self)

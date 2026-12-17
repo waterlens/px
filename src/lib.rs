@@ -9,12 +9,14 @@
 
 pub mod cli;
 pub mod config;
+pub mod connect;
 pub mod envs;
 pub mod mihomo;
 pub mod node;
 pub mod relay;
 pub mod sandbox;
 pub mod signals;
+pub mod ssh;
 pub mod supervisor;
 pub mod tempdir;
 pub mod template;
@@ -43,6 +45,7 @@ pub fn run(argv0: &OsStr, args: Vec<OsString>) -> Result<Outcome> {
             Some(types::BRIDGE) => {
                 return sandbox::linux::run_bridge(&args[1..]).map(|never| match never {});
             }
+            Some(types::CONNECT) => return connect::run(&args[1..]),
             _ => {}
         }
     }

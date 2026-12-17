@@ -12,25 +12,23 @@ mod filter;
 mod hide;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, ensure};
 use nono::{NamespaceProbe, NamespaceSpec, Sandbox, SeccompOpts};
 
-use super::{capabilities, deny, deny::Denied};
+use super::{Env, capabilities, deny, deny::Denied, prepend_path, redirect_ssh};
 use crate::types::{LinuxPlan, Plan, Result};
-use crate::util;
+use crate::{ssh, util};
 
 pub use bridge::run_bridge;
 pub use broker::serve_connect_broker;
-
-type Env = BTreeMap<OsString, OsString>;
 
 fn namespaces(port: u16) -> NamespaceSpec {
     NamespaceSpec::new()
@@ -59,19 +57,32 @@ pub fn namespaces_available() -> bool {
     }
 }
 
-/// Isolate the calling process and return the target's environment.
-pub(super) fn isolate(plan: &Plan, dir: &Path, denied: &[Denied], env: Env) -> Result<Env> {
+/// Isolate the calling process. Returns the target's environment and the
+/// config to give ssh with `-F`, if there is one.
+pub(super) fn isolate(
+    plan: &Plan,
+    dir: &Path,
+    denied: &[Denied],
+    env: Env,
+) -> Result<(Env, Option<PathBuf>)> {
     let mode = plan.linux.context("the plan has no Linux isolation mode")?;
     let hidden = hide::paths(plan);
     let resolved = hide::resolve(&hidden, dir)?;
     match mode {
         LinuxPlan::Namespaces { supervisor } => {
-            enter_namespaces(plan.port, dir, denied, &resolved, supervisor)?;
-            Ok(env)
+            let home = env.get(OsStr::new("HOME")).map(OsString::as_os_str);
+            let ssh = if plan.allow_ssh {
+                ssh::mounts(dir, plan.port, home).context("allow_ssh")?
+            } else {
+                Vec::new()
+            };
+            enter_namespaces(plan.port, dir, denied, &resolved, &ssh, supervisor)?;
+            Ok((env, None))
         }
         LinuxPlan::Host { control } => {
+            let (env, ssh) = redirect_ssh(plan, dir, env)?;
             restrict_in_host(plan.port, &hidden, control)?;
-            shim(dir, denied, env)
+            Ok((shim(dir, denied, env)?, ssh))
         }
     }
 }
@@ -81,6 +92,7 @@ fn enter_namespaces(
     dir: &Path,
     denied: &[Denied],
     hidden: &BTreeMap<PathBuf, bool>,
+    ssh: &[(PathBuf, PathBuf)],
     supervisor: i32,
 ) -> Result<()> {
     let empty = hide::Covers::create(dir)?;
@@ -108,12 +120,21 @@ fn enter_namespaces(
 
     mount(None, Path::new("/"), libc::MS_REC | libc::MS_PRIVATE)
         .context("cannot make the mounts private")?;
+    // First, so that the others cover what they name in there as well. What
+    // the copies leave out, because the user cannot read it, needs no cover.
+    for (copy, path) in ssh {
+        mask(copy, path).context("allow_ssh")?;
+    }
+    let gone = |path: &Path| {
+        ssh.iter().any(|(_, covered)| path.starts_with(covered))
+            && fs::symlink_metadata(path).is_err()
+    };
     let denied: BTreeSet<&Path> = denied.iter().map(|denied| denied.real.as_path()).collect();
-    for path in denied {
+    for path in denied.into_iter().filter(|path| !gone(path)) {
         mask(deny::blocker()?, path)?;
     }
     // After the executables, which may be inside.
-    for (path, is_dir) in hidden {
+    for (path, is_dir) in hidden.iter().filter(|(path, _)| !gone(path)) {
         mask(if *is_dir { &empty.dir } else { &empty.file }, path)?;
     }
     // mihomo reads its configuration and the node again when told to.
@@ -200,13 +221,8 @@ fn shim(dir: &Path, denied: &[Denied], mut env: Env) -> Result<Env> {
         symlink(deny::blocker()?, &link)
             .with_context(|| format!("cannot create {}", link.display()))?;
     }
-    // Only to reject a directory that cannot be part of a PATH.
-    let mut path = std::env::join_paths([&shim])?.into_vec();
-    path.push(b':');
-    // Without PATH, execvp searches these two.
-    let rest = env.remove(std::ffi::OsStr::new("PATH"));
-    path.extend(rest.unwrap_or_else(|| "/bin:/usr/bin".into()).into_vec());
-    env.insert("PATH".into(), OsString::from_vec(path));
+    // Before the ssh wrappers: a denied ssh stays denied.
+    prepend_path(&mut env, &shim)?;
     Ok(env)
 }
 

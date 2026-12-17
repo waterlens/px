@@ -1,7 +1,9 @@
 mixed-port: {{LISTEN_PORT}}
 allow-lan: false
 bind-address: '{{LISTEN_HOST}}'
-ipv6: false
+# Lets allow_tailscale reach fd7a:115c:a1e0::/48. Every other IPv6 address is
+# rejected by the first rule, and the node is reached over IPv4.
+ipv6: true
 find-process-mode: off
 mode: rule
 log-level: warning
@@ -32,10 +34,19 @@ proxy-groups:
     type: select
     use:
       - server
+# Loopback and private addresses, also as names, must not reach the node.
 rules:
   - IP-CIDR6,::/0,REJECT,no-resolve
+  - IP-CIDR,0.0.0.0/8,REJECT,no-resolve
+  - IP-CIDR,127.0.0.0/8,REJECT,no-resolve
+  - IP-CIDR,10.0.0.0/8,REJECT,no-resolve
+  - IP-CIDR,172.16.0.0/12,REJECT,no-resolve
+  - IP-CIDR,192.168.0.0/16,REJECT,no-resolve
+  - IP-CIDR,100.64.0.0/10,REJECT,no-resolve
   - IP-CIDR,169.254.0.0/16,REJECT,no-resolve
   - IP-CIDR,224.0.0.0/4,REJECT,no-resolve
+  - DOMAIN-SUFFIX,localhost,REJECT
+  - DOMAIN-SUFFIX,local,REJECT
   - NETWORK,UDP,PROXY
   - NETWORK,UDP,REJECT-DROP
   - MATCH,PROXY

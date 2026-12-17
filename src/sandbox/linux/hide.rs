@@ -143,6 +143,8 @@ mod tests {
             no_proxy: String::new(),
             env: Default::default(),
             target_env: BTreeMap::new(),
+            allow_tailscale: false,
+            allow_ssh: false,
             deny_executables: Vec::new(),
             mask_paths: vec!["/from/config".into()],
             linux: None,

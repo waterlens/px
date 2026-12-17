@@ -12,6 +12,8 @@ pub type Result<T> = anyhow::Result<T>;
 pub const ENTER_SANDBOX: &str = "__enter-sandbox";
 /// Hidden subcommand: the TCP -> bridge.sock forwarder inside the Linux netns.
 pub const BRIDGE: &str = "__bridge";
+/// Hidden subcommand: ssh's `ProxyCommand`, stdin/stdout <-> mihomo.
+pub const CONNECT: &str = "__connect";
 /// Set to `1` for everything running inside a px sandbox.
 pub const ACTIVE_ENV: &str = "PX_SANDBOX_ACTIVE";
 pub const CONFIG_ENV: &str = "PX_CONFIG";
@@ -114,6 +116,11 @@ pub struct Target {
     pub prepend_args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// These two override the global switches.
+    #[serde(default)]
+    pub allow_tailscale: Option<bool>,
+    #[serde(default)]
+    pub allow_ssh: Option<bool>,
 }
 
 /// `config.toml`. Unknown keys are errors: a typo must not silently weaken
@@ -127,6 +134,10 @@ pub struct Config {
     pub no_proxy: String,
     pub target_env_vars: Vec<String>,
     pub linux_namespaces: bool,
+    /// Let mihomo connect directly to the tailnet this machine is in.
+    pub allow_tailscale: bool,
+    /// Make ssh use the proxy without being told to.
+    pub allow_ssh: bool,
     pub deny_executables: Vec<String>,
     /// Linux: absolute paths hidden from the target, in addition to the
     /// entrances of the host's systemd and D-Bus.
@@ -169,6 +180,9 @@ pub struct Invocation {
     pub node: Option<String>,
     /// `target.node`, only above `default_node`.
     pub target_node: Option<String>,
+    /// `target.allow_tailscale` and `target.allow_ssh`, override the config.
+    pub allow_tailscale: Option<bool>,
+    pub allow_ssh: Option<bool>,
     /// `--scheme`, overrides the config.
     pub scheme: Option<Scheme>,
     /// `--port`; random when absent.
@@ -185,6 +199,8 @@ pub struct Plan {
     pub no_proxy: String,
     pub env: EnvPolicy,
     pub target_env: BTreeMap<String, String>,
+    pub allow_tailscale: bool,
+    pub allow_ssh: bool,
     pub deny_executables: Vec<String>,
     pub mask_paths: Vec<PathBuf>,
     /// Linux only: how the child is isolated. `None` on macOS.

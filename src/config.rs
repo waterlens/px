@@ -41,10 +41,11 @@ impl Default for Config {
             default_node: None,
             mihomo_template: None,
             scheme: Scheme::Http,
-            no_proxy: "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local"
-                .into(),
+            no_proxy: "localhost,127.0.0.1,::1".into(),
             target_env_vars: strings(&["PX_TARGET"]),
             linux_namespaces: true,
+            allow_tailscale: true,
+            allow_ssh: true,
             deny_executables: Vec::new(),
             mask_paths: Vec::new(),
             env: EnvPolicy::default(),
@@ -165,6 +166,7 @@ mod tests {
         assert_eq!(target.node.as_deref(), Some("node_b"));
         assert_eq!(target.prepend_args, ["--no-daemon"]);
         assert_eq!(target.env["MYTOOL_HOME"], "/path");
+        assert_eq!((target.allow_tailscale, target.allow_ssh), (None, None));
         assert!(!config.deny_executables.is_empty());
     }
 
@@ -178,6 +180,9 @@ mod tests {
         assert_eq!(default.no_proxy, example.no_proxy);
         assert_eq!(default.target_env_vars, example.target_env_vars);
         assert_eq!(default.linux_namespaces, example.linux_namespaces);
+        assert_eq!(default.no_proxy, "localhost,127.0.0.1,::1");
+        assert!(default.allow_tailscale && example.allow_tailscale);
+        assert!(default.allow_ssh && example.allow_ssh);
         assert_eq!(default.env.mode, example.env.mode);
         assert_eq!(default.env.keep, example.env.keep);
         assert_eq!(default.env.unset_prefixes, example.env.unset_prefixes);
@@ -195,6 +200,34 @@ mod tests {
         assert_eq!(config.env.mode, EnvMode::Inherit);
         assert_eq!(config.env.keep, EnvPolicy::default().keep);
         assert_eq!(config.env.unset_prefixes, ["SSH_", "LC_"]);
+    }
+
+    /// The effective value is the target's, if it has one.
+    #[test]
+    fn switches_are_global_and_per_target() {
+        let config = parse(
+            "allow_tailscale = false\n\
+             [targets.both]\nbin = \"a\"\nallow_tailscale = true\nallow_ssh = false\n\
+             [targets.neither]\nbin = \"b\"\n",
+        )
+        .unwrap();
+        assert_eq!((config.allow_tailscale, config.allow_ssh), (false, true));
+        let both = &config.targets["both"];
+        assert_eq!(
+            (both.allow_tailscale, both.allow_ssh),
+            (Some(true), Some(false))
+        );
+        let neither = &config.targets["neither"];
+        assert_eq!((neither.allow_tailscale, neither.allow_ssh), (None, None));
+        for wrong in [
+            "allow_ssh = 1",
+            "allow_tailscale = \"yes\"",
+            "allow_tailnet = true",
+        ] {
+            assert!(parse(wrong).is_err(), "{wrong}");
+            let target = format!("[targets.t]\nbin = \"a\"\n{wrong}");
+            assert!(parse(&target).is_err(), "{target}");
+        }
     }
 
     #[test]

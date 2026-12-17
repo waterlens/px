@@ -32,7 +32,8 @@ fn supervise(invocation: &Invocation, loaded: &LoadedConfig, signals: &Signals) 
     let config = &loaded.config;
     let program = cli::resolve_program(invocation)?;
     let link = node::select(invocation, config, &|name| std::env::var_os(name))?;
-    let template = template::load(loaded)?;
+    let allow_tailscale = invocation.allow_tailscale.unwrap_or(config.allow_tailscale);
+    let template = template::load(loaded, allow_tailscale)?;
     // Forks, so it has to come before the first thread.
     #[cfg(target_os = "linux")]
     let namespaces = isolation::namespaces(config);
@@ -51,6 +52,8 @@ fn supervise(invocation: &Invocation, loaded: &LoadedConfig, signals: &Signals) 
         no_proxy: config.no_proxy.clone(),
         env: config.env.clone(),
         target_env: invocation.env.clone(),
+        allow_tailscale,
+        allow_ssh: invocation.allow_ssh.unwrap_or(config.allow_ssh),
         deny_executables: config.deny_executables.clone(),
         mask_paths: config.mask_paths.clone(),
         #[cfg(target_os = "linux")]

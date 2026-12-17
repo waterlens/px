@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::ffi::OsStrExt;
 
 use crate::types::{ACTIVE_ENV, CONFIG_ENV, EnvMode, EnvPolicy, Plan};
@@ -50,7 +51,90 @@ pub fn build(
         set(name, value.as_ref());
     }
     set(ACTIVE_ENV, "1".as_ref());
+    if plan.allow_tailscale {
+        for name in ["no_proxy", "NO_PROXY"] {
+            if let Some(value) = env.get_mut(OsStr::new(name)) {
+                *value = proxy_the_tailnet(&value.to_string_lossy()).into();
+            }
+        }
+    }
     env
+}
+
+/// The tailnet must go through mihomo. Every entry of `no_proxy` that covers
+/// any part of it would send a program there directly, where the sandbox
+/// blocks it; all other entries stay as written.
+fn proxy_the_tailnet(no_proxy: &str) -> String {
+    let kept: Vec<_> = no_proxy
+        .split(',')
+        .filter(|entry| !covers_tailnet(entry))
+        .collect();
+    kept.join(",")
+}
+
+const TAILNET: [(IpAddr, u32); 2] = [
+    (IpAddr::V4(Ipv4Addr::new(100, 64, 0, 0)), 10),
+    (
+        IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 0)),
+        48,
+    ),
+];
+const MAGIC_DNS: &str = "ts.net";
+
+/// A domain covers its subdomains too; a leading `.` or `*.` makes no
+/// difference here.
+fn covers_tailnet(entry: &str) -> bool {
+    let entry = entry.trim().to_ascii_lowercase();
+    if entry == "*" {
+        return true;
+    }
+    if let Some(network) = network(&entry) {
+        return TAILNET.iter().any(|tailnet| overlap(network, *tailnet));
+    }
+    let host = entry.split(':').next().unwrap_or_default();
+    let domain = host.trim_start_matches(['*', '.']).trim_end_matches('.');
+    domain == MAGIC_DNS
+        || domain.ends_with(&format!(".{MAGIC_DNS}"))
+        || MAGIC_DNS.ends_with(&format!(".{domain}"))
+}
+
+/// An address or CIDR network, IPv6 also in brackets, with or without a port.
+fn network(entry: &str) -> Option<(IpAddr, u32)> {
+    let (address, length) = match entry.strip_prefix('[') {
+        Some(rest) => {
+            let (address, after) = rest.split_once(']')?;
+            (address, after.strip_prefix('/'))
+        }
+        None => {
+            let (address, length) = match entry.split_once('/') {
+                Some((address, length)) => (address, Some(length)),
+                None => (entry, None),
+            };
+            // Only IPv4 can have a port without brackets.
+            match address.split_once(':') {
+                Some((v4, port)) if !port.contains(':') => (v4, length),
+                _ => (address, length),
+            }
+        }
+    };
+    let address: IpAddr = address.parse().ok()?;
+    let bits = if address.is_ipv4() { 32 } else { 128 };
+    let length = match length {
+        Some(length) => length.parse().ok().filter(|length| *length <= bits)?,
+        None => bits,
+    };
+    Some((address, length))
+}
+
+/// Whether two networks share an address.
+fn overlap((a, a_length): (IpAddr, u32), (b, b_length): (IpAddr, u32)) -> bool {
+    let (a, b, bits) = match (a, b) {
+        (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a).into(), u32::from(b).into(), 32),
+        (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a), u128::from(b), 128),
+        _ => return false,
+    };
+    let common = a_length.min(b_length);
+    common == 0 || (a ^ b) >> (bits - common) == 0
 }
 
 fn inherited(name: &OsStr, policy: &EnvPolicy) -> bool {
@@ -76,6 +160,8 @@ mod tests {
             no_proxy: "localhost".into(),
             env,
             target_env: BTreeMap::new(),
+            allow_tailscale: false,
+            allow_ssh: false,
             deny_executables: Vec::new(),
             mask_paths: Vec::new(),
             linux: None,
@@ -192,6 +278,61 @@ mod tests {
         ] {
             assert_eq!(env[OsStr::new(name)], value, "{name}");
         }
+    }
+
+    #[test]
+    fn no_proxy_lets_the_tailnet_through_mihomo() {
+        let kept = "localhost, 127.0.0.1,::1,10.0.0.0/8,100.0.0.0/11,100.128.0.0/10,\
+                    fd7a:115c:a1e1::/48,fc00::/8,ts.net.example,.ts.network,example.net,s.net,\
+                    [::1]:8080,,192.168.1.1:80";
+        let dropped = [
+            "100.64.0.0/10",
+            "100.0.0.0/8",
+            "100.100.1.2",
+            "100.100.100.100:53",
+            " 100.127.255.255 ",
+            "0.0.0.0/0",
+            "::/0",
+            "fc00::/7",
+            "fd7a:115c:a1e0::1",
+            "[fd7a:115c:a1e0::1]:22",
+            "[fd7a:115c:a1e0::]/48",
+            "FD7A:115C:A1E0:AB12::/64",
+            "*",
+            " * ",
+            "ts.net",
+            ".ts.net",
+            "*.ts.net",
+            "TS.NET",
+            "host.x.ts.net",
+            ".net",
+            "net",
+            "ts.net:443",
+            "ts.net.",
+        ]
+        .join(",");
+        let mut plan = plan(EnvPolicy::default());
+        plan.no_proxy = format!("{dropped},{kept},{dropped}");
+        plan.allow_tailscale = true;
+        let env = build_from(&[], &plan);
+        assert_eq!(env[OsStr::new("no_proxy")], kept);
+        assert_eq!(env[OsStr::new("NO_PROXY")], kept);
+        plan.allow_tailscale = false;
+        let env = build_from(&[], &plan);
+        assert_eq!(env[OsStr::new("no_proxy")], &*plan.no_proxy);
+    }
+
+    #[test]
+    fn the_final_no_proxy_is_filtered() {
+        let mut plan = plan(EnvPolicy {
+            set: map(&[("no_proxy", "a,100.64.0.1")]),
+            ..EnvPolicy::default()
+        });
+        plan.target_env = map(&[("NO_PROXY", ".ts.net,b")]);
+        plan.allow_tailscale = true;
+        let env = build_from(&[("no_proxy", "ts.net")], &plan);
+        assert_eq!(env[OsStr::new("no_proxy")], "a");
+        assert_eq!(env[OsStr::new("NO_PROXY")], "b");
     }
 
     #[test]

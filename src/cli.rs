@@ -119,6 +119,8 @@ fn run_target(target: &Target, args: Vec<OsString>) -> Action {
         env: target.env.clone(),
         is_target: true,
         target_node: target.node.clone(),
+        allow_tailscale: target.allow_tailscale,
+        allow_ssh: target.allow_ssh,
         ..Invocation::default()
     })
 }
@@ -274,6 +276,8 @@ mod tests {
             node = "n"
             prepend_args = ["--no-daemon", "-x"]
             env = { A = "1" }
+            allow_tailscale = false
+            allow_ssh = true
             [targets."python3.12"]
             bin = "/opt/python"
             [targets.python3]
@@ -360,10 +364,15 @@ mod tests {
                     env: [("A".to_string(), "1".to_string())].into(),
                     is_target: true,
                     target_node: Some("n".into()),
+                    allow_tailscale: Some(false),
+                    allow_ssh: Some(true),
                     ..Invocation::default()
                 }
             );
         }
+        // Not set, so the global values apply.
+        let other = run("python3", &[], &[]);
+        assert_eq!((other.allow_tailscale, other.allow_ssh), (None, None));
     }
 
     #[test]

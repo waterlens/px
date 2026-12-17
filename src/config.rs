@@ -1,0 +1,297 @@
+//! Locating and parsing `config.toml`.
+
+use std::ffi::OsString;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, anyhow};
+
+use crate::node::hide_link;
+use crate::types::{CONFIG_ENV, Config, EnvMode, EnvPolicy, LoadedConfig, Result, Scheme};
+use crate::util;
+
+impl Default for EnvPolicy {
+    fn default() -> Self {
+        Self {
+            mode: EnvMode::Allowlist,
+            keep: strings(&[
+                "HOME",
+                "USER",
+                "LOGNAME",
+                "PATH",
+                "TERM",
+                "SHELL",
+                "TMPDIR",
+                "XDG_RUNTIME_DIR",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_DATA_HOME",
+            ]),
+            unset_prefixes: strings(&["SSH_", "LC_"]),
+            timezone: None,
+            locale: None,
+            set: Default::default(),
+        }
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            default_node: None,
+            mihomo_template: None,
+            scheme: Scheme::Http,
+            no_proxy: "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local"
+                .into(),
+            target_env_vars: strings(&["PX_TARGET"]),
+            linux_namespaces: true,
+            deny_executables: Vec::new(),
+            mask_paths: Vec::new(),
+            env: EnvPolicy::default(),
+            nodes: Default::default(),
+            targets: Default::default(),
+        }
+    }
+}
+
+fn strings(items: &[&str]) -> Vec<String> {
+    items.iter().map(|item| item.to_string()).collect()
+}
+
+/// Read `$PX_CONFIG`, or else the optional
+/// `${XDG_CONFIG_HOME:-$HOME/.config}/px/config.toml`.
+pub fn load() -> Result<LoadedConfig> {
+    match std::env::var_os(CONFIG_ENV).filter(|value| !value.is_empty()) {
+        Some(path) => load_file(&PathBuf::from(path), true),
+        None => {
+            let dir = config_home(std::env::var_os("XDG_CONFIG_HOME"), std::env::home_dir())?;
+            load_file(&dir.join("px/config.toml"), false)
+        }
+    }
+}
+
+/// The XDG spec has a relative `XDG_CONFIG_HOME` ignored, like an empty one.
+fn config_home(xdg: Option<OsString>, home: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(dir) = xdg.map(PathBuf::from).filter(|dir| dir.is_absolute()) {
+        return Ok(dir);
+    }
+    let home = home
+        .filter(|home| !home.as_os_str().is_empty())
+        .with_context(|| format!("cannot determine the home directory; set {CONFIG_ENV}"))?;
+    Ok(home.join(".config"))
+}
+
+fn load_file(path: &Path, required: bool) -> Result<LoadedConfig> {
+    let path = std::path::absolute(path)
+        .with_context(|| format!("cannot resolve config path {}", path.display()))?;
+    let config = match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            parse(&text).map_err(|reason| anyhow!("invalid config {}: {reason}", path.display()))?
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !required => {
+            util::verbose(format_args!(
+                "no config at {}, using defaults",
+                path.display()
+            ));
+            Config::default()
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read config {}", path.display()));
+        }
+    };
+    let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
+    Ok(LoadedConfig { config, dir })
+}
+
+/// The error is built by hand because `toml`'s own `Display` quotes the
+/// offending source line, and serde quotes string values: either could be a
+/// share link.
+fn parse(text: &str) -> std::result::Result<Config, String> {
+    let config: Config = toml::from_str(text).map_err(|error| {
+        let message = match error.message() {
+            message if message.contains("://") => "invalid value",
+            message => message,
+        };
+        match error.span().and_then(|span| text.get(..span.start)) {
+            Some(before) => {
+                let line = before.matches('\n').count() + 1;
+                let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+                format!("line {line}, column {column}: {message}")
+            }
+            None => message.to_string(),
+        }
+    })?;
+    for path in &config.mask_paths {
+        check_mask_path(path)?;
+    }
+    Ok(config)
+}
+
+/// Paths that do not exist are skipped later, so a malformed one would go
+/// unnoticed, and masking `/` would hide everything.
+fn check_mask_path(path: &Path) -> std::result::Result<(), String> {
+    let text = path.to_string_lossy();
+    let has = |wanted: fn(&Component) -> bool| path.components().any(|part| wanted(&part));
+    let problem = if text.contains(char::is_control) {
+        "contains a control character"
+    } else if !path.is_absolute() {
+        "is not an absolute path"
+    } else if has(|part| matches!(part, Component::ParentDir)) {
+        "contains `..`"
+    } else if !has(|part| matches!(part, Component::Normal(_))) {
+        "is the root directory"
+    } else {
+        return Ok(());
+    };
+    Err(format!("mask_paths: {:?} {problem}", hide_link(&text)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../config.example.toml");
+
+    #[test]
+    fn example_parses() {
+        let config = parse(EXAMPLE).unwrap();
+        assert_eq!(config.default_node.as_deref(), Some("node_a"));
+        assert_eq!(config.scheme, Scheme::Http);
+        assert_eq!(config.nodes.len(), 3);
+        assert_eq!(config.env.timezone.as_deref(), Some("America/Los_Angeles"));
+        assert_eq!(config.env.set["BROWSER"], "/usr/bin/false");
+        let target = &config.targets["mytool"];
+        assert_eq!(target.bin, Path::new("/usr/local/bin/mytool-real"));
+        assert_eq!(target.node.as_deref(), Some("node_b"));
+        assert_eq!(target.prepend_args, ["--no-daemon"]);
+        assert_eq!(target.env["MYTOOL_HOME"], "/path");
+        assert!(!config.deny_executables.is_empty());
+    }
+
+    /// The example spells out the documented defaults, so it doubles as their
+    /// reference.
+    #[test]
+    fn defaults_match_the_example() {
+        let example = parse(EXAMPLE).unwrap();
+        let default = parse("").unwrap();
+        assert_eq!(default.scheme, example.scheme);
+        assert_eq!(default.no_proxy, example.no_proxy);
+        assert_eq!(default.target_env_vars, example.target_env_vars);
+        assert_eq!(default.linux_namespaces, example.linux_namespaces);
+        assert_eq!(default.env.mode, example.env.mode);
+        assert_eq!(default.env.keep, example.env.keep);
+        assert_eq!(default.env.unset_prefixes, example.env.unset_prefixes);
+        assert!(default.deny_executables.is_empty());
+        assert!(default.mask_paths.is_empty());
+        assert!(default.env.set.is_empty());
+        assert!(default.env.timezone.is_none() && default.env.locale.is_none());
+        assert!(default.default_node.is_none() && default.mihomo_template.is_none());
+        assert!(default.nodes.is_empty() && default.targets.is_empty());
+    }
+
+    #[test]
+    fn partial_env_table_keeps_other_defaults() {
+        let config = parse("[env]\nmode = \"inherit\"\n").unwrap();
+        assert_eq!(config.env.mode, EnvMode::Inherit);
+        assert_eq!(config.env.keep, EnvPolicy::default().keep);
+        assert_eq!(config.env.unset_prefixes, ["SSH_", "LC_"]);
+    }
+
+    #[test]
+    fn socks5_is_folded_into_socks5h() {
+        for name in ["socks5", "socks5h"] {
+            let config = parse(&format!("scheme = \"{name}\"")).unwrap();
+            assert_eq!(config.scheme, Scheme::Socks5h);
+        }
+        assert!(parse("scheme = \"ftp\"").is_err());
+    }
+
+    #[test]
+    fn errors_give_the_position_but_never_a_link() {
+        for text in [
+            "\nnodes = \"anytls://secret@host\"",
+            "[nodes]\na = \"anytls://secret@host",
+            "[nodes]\na = \"anytls://secret@host\" x",
+            "[nodes]\na = anytls://secret@host",
+            "[nodes]\na = [\"anytls://secret@host\"]",
+            "\nscheme = \"anytls://secret@host\"",
+        ] {
+            let error = parse(text).unwrap_err();
+            assert!(error.contains("line 2"), "{error}");
+            assert!(
+                !error.contains("secret") && !error.contains("host"),
+                "{error}"
+            );
+        }
+        let typo = parse("deny_executable = []").unwrap_err();
+        assert!(typo.contains("deny_executable"), "{typo}");
+    }
+
+    #[test]
+    fn mask_paths_are_absolute_and_not_the_root() {
+        // They need not exist.
+        let paths = ["/run/docker.sock", "/nonexistent/a b", "/a/..b/", "/套接字"];
+        let config = parse(&format!("mask_paths = {paths:?}")).unwrap();
+        assert_eq!(config.mask_paths, paths.map(PathBuf::from));
+        for (bad, reason) in [
+            ("", "not an absolute path"),
+            ("run/docker.sock", "not an absolute path"),
+            ("~/x", "not an absolute path"),
+            ("anytls://secret@host", "not an absolute path"),
+            ("/", "root directory"),
+            ("//./", "root directory"),
+            ("/run/..", "contains `..`"),
+            ("/run/../etc", "contains `..`"),
+            ("/run/a\\nb", "control character"),
+            ("/run/a\\u0000", "control character"),
+            ("/run/a\\u007f", "control character"),
+        ] {
+            let error = parse(&format!("mask_paths = [\"/ok\", \"{bad}\"]")).unwrap_err();
+            assert!(error.starts_with("mask_paths: "), "{error}");
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains(char::is_control), "{error:?}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn only_the_default_file_may_be_missing() {
+        let path = Path::new("/nonexistent/px/config.toml");
+        let loaded = load_file(path, false).unwrap();
+        assert_eq!(loaded.dir, Path::new("/nonexistent/px"));
+        assert!(loaded.config.targets.is_empty());
+        let error = format!("{:#}", load_file(path, true).unwrap_err());
+        assert!(error.contains("/nonexistent/px/config.toml"), "{error}");
+    }
+
+    #[test]
+    fn the_default_file_follows_xdg_config_home() {
+        let home = || Some(PathBuf::from("/home/user"));
+        let dir = |xdg: Option<&str>, home| {
+            config_home(xdg.map(OsString::from), home).map_err(|error| error.to_string())
+        };
+        assert_eq!(dir(Some("/xdg/config"), home()), Ok("/xdg/config".into()));
+        assert_eq!(dir(Some("/xdg/config"), None), Ok("/xdg/config".into()));
+        for xdg in [None, Some(""), Some("relative"), Some("~/.config")] {
+            let expected = Ok("/home/user/.config".into());
+            assert_eq!(dir(xdg, home()), expected, "{xdg:?}");
+        }
+        for home in [None, Some(PathBuf::new())] {
+            let error = dir(Some("relative"), home).unwrap_err();
+            assert!(error.contains(CONFIG_ENV), "{error}");
+        }
+    }
+
+    #[test]
+    fn relative_paths_become_absolute_and_errors_name_the_file() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        // Unit tests run in the package root.
+        let loaded = load_file(Path::new("config.example.toml"), true).unwrap();
+        assert_eq!(loaded.dir, manifest_dir);
+        let error = format!(
+            "{:#}",
+            load_file(&manifest_dir.join("Cargo.toml"), true).unwrap_err()
+        );
+        assert!(error.contains("Cargo.toml: line"), "{error}");
+    }
+}

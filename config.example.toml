@@ -1,0 +1,34 @@
+# px 配置示例。复制到 ${XDG_CONFIG_HOME:-~/.config}/px/config.toml（或用 PX_CONFIG 指定路径）后按需修改。
+# 除 [targets.*].bin 外所有字段均可省略；写错的键名会直接报错。
+
+default_node = "node_a"
+mihomo_template = "mihomo.yaml.tmpl" # 相对本文件所在目录或绝对路径；未配置或文件不存在时用内置模板
+scheme = "http"                      # "http" | "socks5h" | "socks5"（socks5 按 socks5h 处理，避免本地 DNS 泄漏）
+no_proxy = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,.local"
+target_env_vars = ["PX_TARGET"]      # 直接运行 px 且没有 `-- <命令>` 时，依次从这些环境变量读取目标名
+linux_namespaces = true              # Linux：是否启用非特权 user/net/uts/mnt 命名空间加固
+deny_executables = [                 # 禁止执行的程序（命令名或绝对路径），对所有子孙进程生效；默认为空
+  "open", "osascript", "xdg-open", "gio", "sensible-browser"
+]
+# mask_paths = ["/run/docker.sock"]  # 仅 Linux：额外遮罩的绝对路径，程序看不到原有内容；不用命名空间时只拒绝连接其中的 socket。systemd 与 D-Bus 的入口始终遮罩，无需填写
+
+[env]
+mode = "allowlist"                   # "allowlist" 只保留 keep 中的变量 | "inherit" 继承全部
+keep = ["HOME", "USER", "LOGNAME", "PATH", "TERM", "SHELL", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"]
+unset_prefixes = ["SSH_", "LC_"]     # 两种模式下都会剔除的变量名前缀，优先于 keep
+timezone = "America/Los_Angeles"     # 可选：导出 TZ
+locale = "C.UTF-8"                   # 可选：导出 LANG 与 LC_ALL
+set = { NODE_USE_ENV_PROXY = "1", BROWSER = "/usr/bin/false" } # 额外设置的变量
+
+# 节点分享链接含有凭据，建议 chmod 600 本文件。
+[nodes]
+node_a = "hysteria2://password@example.com:20000-50000/"
+node_b = "anytls://password@example.com:443/?sni=example.com" # anytls 省略端口时自动补 :443
+node_c = "vless://uuid@example.com:443?encryption=none&security=reality&type=tcp#tag"
+
+# 创建名为 mytool 的软链接指向 px 即可使用：ln -s "$(command -v px)" ~/.local/bin/mytool
+[targets.mytool]
+bin = "/usr/local/bin/mytool-real"   # 真实程序的路径，或在 PATH 中查找的命令名
+node = "node_b"                      # 可选：覆盖 default_node
+prepend_args = ["--no-daemon"]       # 可选：固定放在用户参数之前
+env = { MYTOOL_HOME = "/path" }      # 可选：仅对该目标注入的环境变量

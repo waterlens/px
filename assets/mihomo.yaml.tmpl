@@ -1,0 +1,41 @@
+mixed-port: {{LISTEN_PORT}}
+allow-lan: false
+bind-address: '{{LISTEN_HOST}}'
+ipv6: false
+find-process-mode: off
+mode: rule
+log-level: warning
+dns:
+  enable: true
+  ipv6: false
+  use-hosts: false
+  use-system-hosts: false
+  enhanced-mode: redir-host
+  default-nameserver:
+    - tls://1.1.1.1:853
+    - tls://8.8.8.8:853
+  proxy-server-nameserver:
+    - tls://1.1.1.1:853
+    - tls://8.8.8.8:853
+  nameserver:
+    - https://1.1.1.1/dns-query#PROXY
+    - https://8.8.8.8/dns-query#PROXY
+proxy-providers:
+  server:
+    type: file
+    path: ./node.txt
+    override:
+      ip-version: ipv4
+      udp: true
+proxy-groups:
+  - name: PROXY
+    type: select
+    use:
+      - server
+rules:
+  - IP-CIDR6,::/0,REJECT,no-resolve
+  - IP-CIDR,169.254.0.0/16,REJECT,no-resolve
+  - IP-CIDR,224.0.0.0/4,REJECT,no-resolve
+  - NETWORK,UDP,PROXY
+  - NETWORK,UDP,REJECT-DROP
+  - MATCH,PROXY

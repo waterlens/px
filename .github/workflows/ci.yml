@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # Unlike the implicit default, this fails a pipeline if any part fails.
+    shell: bash
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    # A broken environment can make a test hang instead of fail.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - run: cargo fmt --all -- --check
+
+      - run: cargo clippy --all-targets --locked -- -D warnings
+
+      # Their cfg branches differ from the host's; the release builds them.
+      - name: Clippy for the Linux release targets
+        if: runner.os == 'Linux'
+        run: |
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            rustup target add "$target"
+            cargo clippy --all-targets --locked --target "$target" -- -D warnings
+          done
+
+      # As on a stock Ubuntu: unshare succeeds, but the namespace grants no
+      # capabilities. px has to notice that and run without namespaces.
+      # tests/sandbox.rs prints the SKIPPED line when px finds none.
+      - name: Test with user namespaces restricted
+        if: runner.os == 'Linux'
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          cargo test --locked -- --show-output 2>&1 | tee test.log
+          if ! grep -q 'SKIPPED for namespace mode' test.log; then
+            echo 'The tests did not run without namespaces.' >&2
+            exit 1
+          fi
+
+      - name: Allow user namespaces
+        if: runner.os == 'Linux'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # Without namespaces the tests still pass, so look for the SKIPPED line.
+      - name: Test
+        run: |
+          cargo test --locked -- --show-output 2>&1 | tee test.log
+          if grep -m1 'SKIPPED for namespace mode' test.log; then
+            exit 1
+          fi

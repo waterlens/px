@@ -149,12 +149,38 @@ impl Supervisor {
 
     /// An executable that leaves `<name>.ran` behind.
     fn program(&self, name: &str) -> PathBuf {
+        let marker = self.work_path(&format!("{name}.ran"));
+        self.script(name, &format!(": > '{}'", marker.display()))
+    }
+
+    /// Write a script in `bin/`. Scripts in `bin/` must have distinct contents
+    /// so `px lock` does not treat them as shared version-manager shims.
+    fn script(&self, name: &str, body: &str) -> PathBuf {
         fs::create_dir_all(self.work_path("bin")).unwrap();
         let path = self.work_path("bin").join(name);
-        let marker = self.work_path(&format!("{name}.ran"));
-        let script = format!("#!/bin/sh\n: > '{}'\n", marker.display());
-        common::write_program(&path, &script, 0o755);
+        common::write_program(&path, &format!("#!/bin/sh\n{body}\n"), 0o755);
         path
+    }
+
+    /// Lock `program` via `px lock` (using isolated dirs in the workspace) and
+    /// return `(orig, locked)` for `Plan::restore_mounts`.
+    fn lock(&self, program: &Path) -> (PathBuf, PathBuf) {
+        let name = program.file_name().unwrap().to_str().unwrap();
+        let config = self.work_path("config.toml");
+        let target = format!("[targets.{name}]\nbin = '{}'\n", program.display());
+        fs::write(&config, target).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_px"))
+            .args(["lock", name])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("PX_CONFIG", &config)
+            .env("HOME", self.work_path("home"))
+            .env("XDG_DATA_HOME", self.work_path("data"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let real = program.canonicalize().unwrap();
+        px::lock::locked_pair(&real).unwrap_or_else(|| panic!("not locked: {output:?}"))
     }
 
     fn ran(&self, name: &str) -> bool {
@@ -194,6 +220,22 @@ impl Supervisor {
 
     /// Run a role of `inside` without any proxy variable; it must succeed.
     fn run_inside(&mut self, role: &str) {
+        let this = std::env::current_exe().unwrap();
+        let command = [&[this.to_str().unwrap()][..], &INSIDE].concat();
+        let output = self.run_role(role, &command);
+        assert!(
+            output.status.success(),
+            "{role} in {:?} mode: {}\n{}{}",
+            self.mode,
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Run `command` (entering `inside` in this binary or a copy) under
+    /// `ROLE = role` with all proxy environment variables stripped.
+    fn run_role(&mut self, role: &str, command: &[&str]) -> Output {
         self.env(ROLE, role);
         let dir = self.work.0.to_str().unwrap().to_string();
         self.env(DIR, dir);
@@ -214,18 +256,8 @@ impl Supervisor {
         ] {
             args.extend(["-u", name]);
         }
-        let this = std::env::current_exe().unwrap();
-        args.push(this.to_str().unwrap());
-        args.extend(INSIDE);
-        let output = self.run("/usr/bin/env", &args);
-        assert!(
-            output.status.success(),
-            "{role} in {:?} mode: {}\n{}{}",
-            self.mode,
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        args.extend(command);
+        self.run("/usr/bin/env", &args)
     }
 
     /// `run_inside`, while `outside` works with the work dir next to it.
@@ -847,6 +879,177 @@ fn a_development_server_in_python_works() {
     }
 }
 
+/// Arguments requiring exact shell quoting to survive stub forwarding unchanged.
+const AWKWARD: [&str; 6] = ["a b", "it's", "", "--", "-n", "*"];
+
+#[test]
+fn a_locked_script_runs_by_its_locked_path() {
+    for mode in modes() {
+        let mut supervisor = Supervisor::new(mode);
+        let body = r#"cat "${0%/*}/beside"; printf '%s|' locked-script "$0" "$@"; exit 7"#;
+        let (orig, locked) = supervisor.lock(&supervisor.script("locked-script", body));
+        fs::write(supervisor.work_path("bin/beside"), "found beside it\n").unwrap();
+        supervisor.plan.restore_mounts = vec![(orig.clone(), locked.clone())];
+        let output = supervisor.run(&locked, &AWKWARD);
+        let seen = if platform::restores(mode) {
+            &locked
+        } else {
+            &orig
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!(
+                "found beside it\nlocked-script|{}|a b|it's||--|-n|*|",
+                seen.display()
+            ),
+            "{mode:?}: {output:?}"
+        );
+        assert_eq!(output.status.code(), Some(7), "{mode:?}: {output:?}");
+    }
+}
+
+#[test]
+fn a_locked_binary_runs_by_its_locked_path() {
+    for mode in modes() {
+        let mut supervisor = Supervisor::new(mode);
+        let copy = supervisor.work_path("locked-binary");
+        let copied = Command::new("cp")
+            .arg(std::env::current_exe().unwrap())
+            .arg(&copy)
+            .status();
+        assert!(copied.unwrap().success());
+        let (orig, locked) = supervisor.lock(&copy);
+        supervisor.plan.restore_mounts = vec![(orig.clone(), locked.clone())];
+        let command = [&[locked.to_str().unwrap()][..], &INSIDE, &["--"], &AWKWARD].concat();
+        let output = supervisor.run_role("locked", &command);
+        assert_eq!(output.status.code(), Some(7), "{mode:?}: {output:?}");
+        assert!(
+            output.stdout.ends_with(b"\nthe program ran\n"),
+            "{output:?}"
+        );
+
+        let seen = fs::read_to_string(supervisor.work_path("seen")).unwrap();
+        let seen: serde_json::Value = serde_json::from_str(&seen).unwrap();
+        assert_eq!(seen["args"], serde_json::json!(command[1..]), "{mode:?}");
+        assert_eq!(seen["argv0"], locked.to_str().unwrap(), "{mode:?}");
+        if cfg!(target_os = "linux") {
+            let exe = if platform::restores(mode) {
+                &locked
+            } else {
+                &orig
+            };
+            assert_eq!(seen["exe"], exe.to_str().unwrap(), "{mode:?}");
+        }
+    }
+}
+
+/// Stale or mismatched `restore_mounts` entries (from upgrades or deletions
+/// between planning and sandbox entry) are skipped safely.
+#[test]
+fn restore_mounts_that_do_not_hold_any_more_are_left_out() {
+    for mode in modes() {
+        let mut supervisor = Supervisor::new(mode);
+        let print = |what: &str| format!(r#"printf '%s|' {what} "$0""#);
+        let upgraded = supervisor.lock(&supervisor.script("upgraded", &print("v1")));
+        let damaged = supervisor.lock(&supervisor.script("damaged", &print("damaged")));
+        let other = supervisor.lock(&supervisor.script("other", &print("other")));
+        // Upgrade `upgraded` over its stub while leaving `.px-orig.upgraded` beside it.
+        let new = supervisor.script("upgraded.new", &print("v2"));
+        fs::rename(new, &upgraded.1).unwrap();
+        fs::remove_file(&damaged.0).unwrap();
+        let missing = supervisor.work_path("missing");
+        supervisor.plan.restore_mounts = vec![
+            upgraded.clone(),
+            damaged,
+            (missing.join(".px-orig.tool"), missing.join("tool")),
+            // Mismatched pair: `upgraded`'s backup paired with `other`'s stub.
+            (upgraded.0.clone(), other.1.clone()),
+        ];
+        let programs = [&upgraded.1, &other.1].map(|path| path.to_str().unwrap());
+        let output = supervisor.run(
+            "/bin/sh",
+            &["-c", r#""$0" && "$1""#, programs[0], programs[1]],
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("v2|{}|other|{}|", upgraded.1.display(), other.0.display()),
+            "{mode:?}: {output:?}"
+        );
+        assert!(output.status.success(), "{mode:?}: {output:?}");
+    }
+}
+
+/// Even without a `restore_mounts` entry (e.g. a binary locked after planning
+/// or invoked indirectly), the stub passes inside the kernel sandbox.
+#[test]
+fn a_locked_program_runs_through_its_stub_without_a_restore_mount() {
+    for mode in modes() {
+        let supervisor = Supervisor::new(mode);
+        let body = r#"printf '%s|' unannounced "$0" "$@""#;
+        let (orig, locked) = supervisor.lock(&supervisor.script("unannounced", body));
+        let output = supervisor.run(&locked, &["x"]);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("unannounced|{}|x|", orig.display()),
+            "{mode:?}: {output:?}"
+        );
+        assert!(output.status.success(), "{mode:?}: {output:?}");
+    }
+}
+
+#[test]
+fn a_denied_locked_program_is_blocked_by_both_its_paths() {
+    let strictest = platform::strictest();
+    for mode in modes() {
+        let mut supervisor = Supervisor::new(mode);
+        let denied = supervisor.program("denied");
+        let (orig, locked) = supervisor.lock(&denied);
+        // In namespace mode `restore_mounts` bind-mounts the binary first, and
+        // `deny_executables` masks both paths on top.
+        supervisor.plan.restore_mounts = vec![(orig.clone(), locked.clone())];
+        supervisor.plan.deny_executables = vec![denied.to_str().unwrap().into()];
+        let blocked = platform::BLOCKED_EXIT;
+        for program in [&locked, &orig] {
+            let output = supervisor.run(program, &[]);
+            assert_eq!(output.status.code(), Some(blocked), "{mode:?}: {output:?}");
+            assert_eq!(output.stdout, b"", "{mode:?}");
+        }
+        if Some(mode) == strictest {
+            // Also check enforcement across grandchild processes.
+            let script =
+                r#"for program; do sh -c 'sh -c "\"\$0\"; echo \$?" "$0"' "$program"; done"#;
+            let programs = [&locked, &orig].map(|path| path.to_str().unwrap());
+            let output =
+                supervisor.run("/bin/sh", &[&["-c", script, "sh"][..], &programs].concat());
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("{blocked}\n{blocked}\n"),
+                "{output:?}"
+            );
+        }
+        assert!(!supervisor.ran("denied"), "{mode:?}");
+    }
+}
+
+/// Invoking `px __locked` inside the sandbox remains subject to the sandbox's
+/// network restrictions.
+#[test]
+fn the_command_behind_lock_stubs_is_no_way_out() {
+    let px = env!("CARGO_BIN_EXE_px");
+    let this = std::env::current_exe().unwrap();
+    let command = [
+        &[px, "__locked", "/no/such/stub", this.to_str().unwrap()][..],
+        &INSIDE,
+    ]
+    .concat();
+    for mode in modes() {
+        let mut supervisor = Supervisor::new(mode);
+        supervisor.env(BLOCKED, "1.1.1.1:443");
+        let output = supervisor.run_role("blocked", &command);
+        assert!(output.status.success(), "{mode:?}: {output:?}");
+    }
+}
+
 /// Listeners of the host on its loopback, which the sandbox must not reach.
 /// Seatbelt cannot tell them from the sandbox's own: none on macOS.
 fn loopback_services() -> Vec<TcpListener> {
@@ -937,6 +1140,7 @@ fn inside() {
             let error = io::Error::last_os_error();
             assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
         }
+        "locked" => locked(Path::new(&var(DIR))),
         role => platform::inside(role, port),
     }
 }
@@ -1367,6 +1571,20 @@ fn terminal() {
     }
 }
 
+/// Record `argv[0]`, `current_exe()`, and remaining args for a locked binary
+/// copy, then exit 7.
+fn locked(dir: &Path) {
+    let mut args = std::env::args();
+    let seen = serde_json::json!({
+        "argv0": args.next(),
+        "exe": std::env::current_exe().unwrap(),
+        "args": args.collect::<Vec<_>>(),
+    });
+    post(dir, "seen", &seen.to_string());
+    println!("\nthe program ran");
+    std::process::exit(7);
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::net::{Ipv4Addr, SocketAddrV4};
@@ -1434,6 +1652,11 @@ mod linux {
             Mode::Namespaces => "bridge\n",
             Mode::Host => "tcp\n",
         }
+    }
+
+    /// Whether `restore_mounts` bind-mounts the original binary over its stub.
+    pub fn restores(mode: Mode) -> bool {
+        mode == Mode::Namespaces
     }
 
     /// `plan` as a supervisor that needs no further preparation would write it.
@@ -1988,6 +2211,65 @@ mod linux {
         assert_eq!(output.stdout, b"ro,\n", "{output:?}");
         assert!(!supervisor.ran("by-path"));
         assert!(fs::read_to_string(by_path).unwrap().contains("by-path.ran"));
+    }
+
+    /// Both the locked path and `.px-orig.<name>` are mounted read-only inside
+    /// the namespace sandbox and resist modification, rename, unlink, or unmount.
+    #[test]
+    fn the_program_of_a_lock_is_read_only_at_both_its_paths() {
+        if !has(Mode::Namespaces) {
+            return;
+        }
+        let mut supervisor = Supervisor::new(Mode::Namespaces);
+        let program = supervisor.program("locked");
+        let content = fs::read_to_string(&program).unwrap();
+        let (orig, locked) = supervisor.lock(&program);
+        let stub = fs::read(&locked).unwrap();
+        supervisor.plan.restore_mounts = vec![(orig.clone(), locked.clone())];
+
+        let script = r#"
+            for path; do
+                cat "$path"
+                awk -v path="$path" '$5 == path { print substr($6, 1, 3) }' /proc/self/mountinfo
+                echo changed >> "$path" || echo unchanged
+                echo 'echo replaced' > "$path.new"; mv -f "$path.new" "$path"; rm -f "$path.new"
+                rm -f "$path"; mv "$path" "$path.moved"; umount "$path"; unshare -rm umount "$path"
+                cat "$path"
+            done
+        "#;
+        let paths = [&locked, &orig].map(|path| path.to_str().unwrap());
+        let output = supervisor.run("/bin/sh", &[&["-c", script, "sh"][..], &paths].concat());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{content}ro,\nunchanged\n{content}").repeat(2),
+            "{output:?}"
+        );
+        assert_eq!(fs::read(&locked).unwrap(), stub);
+        assert_eq!(fs::read_to_string(&orig).unwrap(), content);
+        let names = fs::read_dir(supervisor.work_path("bin")).unwrap();
+        let mut names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, [".px-orig.locked", "locked"]);
+    }
+
+    /// `mask_paths` covers both the locked path and `.px-orig.<name>` on top of
+    /// `restore_mounts`.
+    #[test]
+    fn a_hidden_locked_program_is_hidden_by_both_its_paths() {
+        if !has(Mode::Namespaces) {
+            return;
+        }
+        let mut supervisor = Supervisor::new(Mode::Namespaces);
+        let hidden = supervisor.program("hidden");
+        let (orig, locked) = supervisor.lock(&hidden);
+        supervisor.plan.restore_mounts = vec![(orig.clone(), locked.clone())];
+        supervisor.plan.mask_paths = vec![hidden];
+        let paths = [&locked, &orig].map(|path| path.to_str().unwrap());
+        let output = supervisor.run(
+            "/bin/sh",
+            &["-c", r#"cat "$0" "$1" | wc -c"#, paths[0], paths[1]],
+        );
+        assert_eq!(output.stdout, b"0\n", "{output:?}");
     }
 
     #[test]
@@ -3099,6 +3381,11 @@ mod macos {
 
     pub fn greeting(_: Mode) -> &'static str {
         "tcp\n"
+    }
+
+    /// Seatbelt does not use bind mounts; locked binaries run via their stub.
+    pub fn restores(_: Mode) -> bool {
+        false
     }
 
     pub fn complete(plan: &Plan) -> Plan {

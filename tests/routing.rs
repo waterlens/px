@@ -48,7 +48,9 @@ impl Fixture {
     /// A symlink to px, by which it is then invoked.
     fn link(&self, name: &str) -> Command {
         let link = self.dir.join(name);
-        symlink(PX, &link).unwrap();
+        if link.symlink_metadata().is_err() {
+            symlink(PX, &link).unwrap();
+        }
         self.command(link)
     }
 
@@ -270,4 +272,448 @@ fn verbose_output_stays_off_stdout() {
     assert!(output.status.success());
     assert_eq!(output.stdout, b"");
     assert!(output.stderr.starts_with(b"px: [verbose] "));
+}
+
+fn strings(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+/// Subcommands recognized when `px` is invoked directly with them first.
+const SUBCOMMANDS: [&[&str]; 5] = [
+    &["doctor"],
+    &["lock", "x"],
+    &["unlock"],
+    &["sync"],
+    &["init", "zsh"],
+];
+
+#[test]
+fn subcommands_are_arguments_of_a_target() {
+    let fixture = Fixture::new("subcommand-args");
+    for args in SUBCOMMANDS {
+        let expected = nul_separated(&["from target", "--fixed"], &strings(args));
+        assert_prints(fixture.link("dump").args(args), &expected);
+        assert_prints(
+            fixture.command(PX).env("PX_TARGET", "dump").args(args),
+            &expected,
+        );
+    }
+    // Internal `__*` commands are also forwarded as target args in symlink mode.
+    for args in [&["__locked", "a", "b"][..], &["__enter-sandbox"]] {
+        let expected = nul_separated(&["from target", "--fixed"], &strings(args));
+        assert_prints(fixture.link("dump").args(args), &expected);
+    }
+}
+
+#[test]
+fn subcommands_are_commands_and_arguments_after_double_dash() {
+    let fixture = Fixture::new("subcommand-explicit");
+    let script = r#"printf "%s\0" "$@""#;
+    for args in SUBCOMMANDS {
+        assert_prints(
+            fixture
+                .command(PX)
+                .env("PX_TARGET", "dump")
+                .args(["--", "sh", "-c", script, "sh"])
+                .args(args),
+            &nul_separated(&[], &strings(args)),
+        );
+    }
+    let mut doctor = fixture.command(PX);
+    assert_fails(
+        doctor.args(["--", "doctor"]),
+        127,
+        "command not found: doctor",
+    );
+}
+
+#[test]
+fn subcommands_check_their_arguments() {
+    let fixture = Fixture::new("subcommand-usage");
+    for (args, code, message) in [
+        (
+            &["sync", "x"][..],
+            2,
+            "`px sync` takes no arguments\nusage: px sync ",
+        ),
+        (&["sync", "--"], 2, "`px sync` takes no arguments\n"),
+        (
+            &["doctor", "--help"],
+            2,
+            "`px doctor` takes no arguments\nusage: px doctor ",
+        ),
+        (
+            &["init"],
+            2,
+            "`px init` needs the name of a shell\nusage: px init <fish|zsh|bash> ",
+        ),
+        (&["init", "tcsh"], 2, "unknown shell `tcsh` for `px init`\n"),
+        (
+            &["init", "zsh", "bash"],
+            2,
+            "`px init` takes the name of one shell\n",
+        ),
+        (&["init", "-h"], 2, "unknown option `-h` for `px init`\n"),
+        (
+            &["lock", "-a"],
+            2,
+            "unknown option `-a` for `px lock`\nusage: px lock [TARGET...] ",
+        ),
+        (
+            &["lock", "--", "dump"],
+            2,
+            "unknown option `--` for `px lock`\n",
+        ),
+        (
+            &["unlock", "dump", "--all"],
+            2,
+            "unknown option `--all` for `px unlock`\n",
+        ),
+        (&["lock", "nosuch"], 1, "no target `nosuch` in the config"),
+        (
+            &["unlock", "dump", "nosuch"],
+            1,
+            "no target `nosuch` in the config",
+        ),
+        (
+            &["lock", "anytls://secret@h"],
+            1,
+            "no target `<share link>` in the config",
+        ),
+        (
+            &["init", "anytls://secret@h"],
+            2,
+            "unknown shell `<share link>`",
+        ),
+        // Options before a subcommand name fall through to normal command parsing.
+        (&["-n", "x", "sync"], 2, "missing `--` before `sync`"),
+    ] {
+        let mut command = fixture.command(PX);
+        assert_fails(command.args(args), code, message);
+        let stderr = output(&mut command).stderr;
+        assert!(!String::from_utf8_lossy(&stderr).contains("secret"));
+    }
+    let mut odd = fixture.command(PX);
+    odd.arg("init").arg(OsStr::from_bytes(b"\xff"));
+    assert_fails(&mut odd, 2, "unknown shell");
+}
+
+#[test]
+fn init_and_doctor_need_no_usable_config() {
+    let fixture = Fixture::new("bad-config");
+    std::fs::write(fixture.dir.join("broken.toml"), "[targets.x\n").unwrap();
+    let data = fixture.dir.join("data");
+    let quoted = format!("'{}'", data.join("px/bin").display());
+    for (config, problem) in [
+        ("broken.toml", "invalid config"),
+        ("missing.toml", "cannot read config"),
+    ] {
+        let config = fixture.dir.join(config);
+        let px = || {
+            let mut command = fixture.command(PX);
+            command
+                .env("PX_CONFIG", &config)
+                .env("XDG_DATA_HOME", &data);
+            command
+        };
+        let message = format!("{problem} {}", config.display());
+        for shell in ["fish", "zsh", "bash"] {
+            let output = output(px().args(["init", shell]));
+            assert!(output.status.success(), "{shell}: {output:?}");
+            let script = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                script.contains("_px_hook") && script.contains(&quoted),
+                "{script}"
+            );
+            assert_eq!(output.stderr, b"", "{shell}");
+        }
+
+        let output = output(px().arg("doctor"));
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{report}");
+        assert!(report.starts_with("[core]\n"), "{report}");
+        let config_line = report
+            .lines()
+            .find(|line| line.trim_start().starts_with("config"));
+        assert!(
+            config_line.is_some_and(|line| line.contains("FAIL") && line.contains(&message)),
+            "{report}"
+        );
+        assert_eq!(output.stderr, b"");
+
+        // Usage errors still return exit code 2 regardless of config validity.
+        for (args, usage) in [
+            (
+                &["init", "tcsh"][..],
+                "unknown shell `tcsh` for `px init`\nusage: px init <",
+            ),
+            (
+                &["init"],
+                "`px init` needs the name of a shell\nusage: px init <",
+            ),
+            (
+                &["init", "zsh", "bash"],
+                "`px init` takes the name of one shell\nusage: px init <",
+            ),
+            (
+                &["init", "-h"],
+                "unknown option `-h` for `px init`\nusage: px init <",
+            ),
+            (
+                &["doctor", "x"],
+                "`px doctor` takes no arguments\nusage: px doctor ",
+            ),
+        ] {
+            assert_fails(px().args(args), 2, usage);
+        }
+        // `sync`, `lock`, and `unlock` load and validate the config first.
+        for args in [
+            &["sync"][..],
+            &["sync", "x"],
+            &["lock"],
+            &["lock", "-x"],
+            &["lock", "x"],
+            &["unlock"],
+            &["unlock", "--all"],
+        ] {
+            assert_fails(px().args(args), 1, &message);
+        }
+        assert!(!data.exists());
+    }
+}
+
+#[test]
+fn a_config_that_does_not_load_still_names_the_target_variables() {
+    let fixture = Fixture::new("bad-config-vars");
+    let config = fixture.dir.join("config.toml");
+    // Valid TOML syntax, but fails `Config` deserialization due to `bogus`.
+    let custom = "target_env_vars = [\"MYTARGET\"]\nbogus = 1\n";
+    std::fs::write(&config, custom).unwrap();
+    let px = |vars: &[(&str, &str)]| {
+        let mut command = fixture.command(PX);
+        command
+            .env("XDG_DATA_HOME", fixture.dir.join("data"))
+            .envs(vars.iter().copied());
+        command
+    };
+    let works = |command: &mut Command| {
+        let init = output(command.args(["init", "bash"]));
+        assert!(init.status.success(), "{init:?}");
+        assert!(String::from_utf8(init.stdout).unwrap().contains("_px_hook"));
+    };
+
+    // Non-empty `MYTARGET` selects target mode, which loads the full config and fails.
+    for args in [
+        &["init", "bash"][..],
+        &["init", "tcsh"],
+        &["doctor"],
+        &["sync"],
+    ] {
+        assert_fails(
+            px(&[("MYTARGET", "dump")]).args(args),
+            1,
+            "unknown field `bogus`",
+        );
+    }
+    // Unset/empty `MYTARGET` (or overridden default `PX_TARGET`) stays in subcommand mode.
+    for vars in [&[][..], &[("MYTARGET", "")], &[("PX_TARGET", "dump")]] {
+        works(&mut px(vars));
+        let doctor = output(px(vars).arg("doctor"));
+        assert_eq!(doctor.status.code(), Some(1));
+        assert!(doctor.stdout.starts_with(b"[core]\n"));
+    }
+
+    // Even with broken TOML later in the file, a single-line top-level `target_env_vars` is honored.
+    std::fs::write(&config, "target_env_vars = [\"MYTARGET\"]\n[targets.x\n").unwrap();
+    let mut init = px(&[("MYTARGET", "dump")]);
+    assert_fails(init.args(["init", "bash"]), 1, "unclosed table");
+    works(&mut px(&[("PX_TARGET", "dump")]));
+    // Multi-line `target_env_vars` in invalid TOML falls back to default `PX_TARGET`.
+    let spread = "target_env_vars = [\n  \"MYTARGET\",\n]\n[targets.x\n";
+    std::fs::write(&config, spread).unwrap();
+    let mut init = px(&[("PX_TARGET", "dump")]);
+    assert_fails(init.args(["init", "bash"]), 1, "unclosed table");
+    works(&mut px(&[("MYTARGET", "dump")]));
+
+    // Same fallback extraction applies to `$XDG_CONFIG_HOME/px/config.toml`.
+    let xdg = fixture.dir.join("xdg");
+    std::fs::create_dir_all(xdg.join("px")).unwrap();
+    std::fs::write(xdg.join("px/config.toml"), custom).unwrap();
+    let default_file = |vars: &[(&str, &str)]| {
+        let mut command = px(vars);
+        command.env_remove("PX_CONFIG").env("XDG_CONFIG_HOME", &xdg);
+        command
+    };
+    let mut init = default_file(&[("MYTARGET", "dump")]);
+    assert_fails(init.args(["init", "bash"]), 1, "unknown field `bogus`");
+    works(&mut default_file(&[("PX_TARGET", "dump")]));
+}
+
+#[test]
+fn an_empty_target_variable_leaves_the_subcommand_to_px() {
+    let fixture = Fixture::new("empty-target-var");
+    let data = fixture.dir.join("data");
+    let px = || {
+        let mut command = fixture.command(PX);
+        command.env("PX_TARGET", "").env("XDG_DATA_HOME", &data);
+        command
+    };
+    let doctor = output(px().arg("doctor"));
+    let report = String::from_utf8(doctor.stdout).unwrap();
+    assert!(report.starts_with("[core]\n"), "{report}");
+    assert!(report.contains("\n[target: dump]\n"), "{report}");
+    let sync = output(px().arg("sync"));
+    assert!(sync.status.success(), "{sync:?}");
+    assert_eq!(sync.stdout, b"");
+    assert!(
+        data.join("px/bin/dump")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
+    );
+}
+
+#[test]
+fn sync_links_the_targets_to_px() {
+    let fixture = Fixture::new("sync");
+    let names = ["dump", "loop", "lost", "sh"];
+    let px = Path::new(PX).canonicalize().unwrap();
+    let note = |bin: &Path| {
+        format!(
+            "px: {} is not first in PATH; set that up with `px init <shell>`\n",
+            bin.display()
+        )
+    };
+    for (home, data) in [("XDG_DATA_HOME", "data"), ("HOME", "home/.local/share")] {
+        let bin = fixture.dir.join(data).join("px/bin");
+        let root = fixture.dir.join(data.split('/').next().unwrap());
+        let output = output(fixture.command(PX).env(home, &root).arg("sync"));
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(output.stdout, b"");
+        let mut expected = String::new();
+        for name in names {
+            let link = bin.join(name);
+            let target = std::fs::read_link(&link).unwrap();
+            assert_eq!(target.canonicalize().unwrap(), px);
+            expected += &format!("px: created {} -> {}\n", link.display(), target.display());
+        }
+        assert_eq!(stderr, expected + &note(&bin));
+        // `bin.lock` sits beside `px/bin` so it does not pollute `PATH`.
+        assert!(fixture.dir.join(data).join("px/bin.lock").is_file());
+    }
+
+    let tools = fixture.dir.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    symlink(PX, tools.join("px")).unwrap();
+    let tools_first = format!("{}:/usr/bin:/bin", tools.display());
+    let sync = |data: &str, path: &str| {
+        let mut command = fixture.command(PX);
+        command
+            .env("XDG_DATA_HOME", fixture.dir.join(data))
+            .env("PATH", path)
+            .arg("sync");
+        let output = output(&mut command);
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(output.stdout, b"");
+        stderr
+    };
+    let up_to_date = |bin: &Path| format!("px: {} is up to date\n", bin.display());
+    let targets = |bin: &Path| names.map(|name| std::fs::read_link(bin.join(name)).unwrap());
+
+    // Existing links pointing to this `px` binary stay as-is even if `PATH` offers another symlink.
+    let bin = fixture.dir.join("data/px/bin");
+    let before = targets(&bin);
+    assert_eq!(sync("data", &tools_first), up_to_date(&bin) + &note(&bin));
+    assert_eq!(targets(&bin), before);
+
+    // Fresh links point to the `px` symlink found in `PATH`, and stay valid when `PATH` later omits it.
+    let bin = fixture.dir.join("other/px/bin");
+    let created: String = names
+        .iter()
+        .map(|name| {
+            let link = bin.join(name);
+            let target = tools.join("px");
+            format!("px: created {} -> {}\n", link.display(), target.display())
+        })
+        .collect();
+    assert_eq!(sync("other", &tools_first), created + &note(&bin));
+    assert_eq!(
+        sync("other", "/usr/bin:/bin"),
+        up_to_date(&bin) + &note(&bin)
+    );
+    assert_eq!(targets(&bin), names.map(|_| tools.join("px")));
+
+    // Broken links whose `px` target disappeared are updated.
+    std::fs::remove_file(tools.join("px")).unwrap();
+    let stderr = sync("other", "/usr/bin:/bin");
+    let mut expected = String::new();
+    for (name, target) in names.iter().zip(targets(&bin)) {
+        assert_eq!(target.canonicalize().unwrap(), px);
+        let (link, old) = (bin.join(name), tools.join("px"));
+        expected += &format!(
+            "px: changed {} -> {} (was {})\n",
+            link.display(),
+            target.display(),
+            old.display()
+        );
+    }
+    assert_eq!(stderr, expected + &note(&bin));
+}
+
+#[test]
+fn a_target_is_never_found_in_the_shadow_directory() {
+    let fixture = Fixture::new("shadowed");
+    let bin = fixture.dir.join("data/px/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Any entry inside `px/bin` is skipped when resolving the target binary.
+    symlink("/usr/bin/false", bin.join("sh")).unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    assert_prints(
+        fixture
+            .link("sh")
+            .env("PATH", &path)
+            .env("XDG_DATA_HOME", fixture.dir.join("data")),
+        b"real sh\n",
+    );
+}
+
+#[test]
+fn syncs_at_the_same_time_all_succeed() {
+    let fixture = Fixture::new("sync-race");
+    let other = fixture.dir.join("other.toml");
+    let targets = "[targets.dump]\nbin = \"/bin/sh\"\n[targets.extra]\nbin = \"/bin/sh\"\n";
+    std::fs::write(&other, targets).unwrap();
+    let tools = fixture.dir.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    symlink(PX, tools.join("px")).unwrap();
+    let data = fixture.dir.join("data");
+    let tools_first = format!("{}:/usr/bin:/bin", tools.display());
+    // Alternate configs and `PATH` across concurrent runs to race link creation, updates, and removals.
+    for round in 0..20 {
+        let syncs: Vec<_> = (0..6)
+            .map(|n| {
+                let mut command = fixture.command(PX);
+                command.env("XDG_DATA_HOME", &data).arg("sync");
+                if (n + round) % 2 == 0 {
+                    command.env("PX_CONFIG", &other);
+                }
+                if n % 3 == 0 {
+                    command.env("PATH", &tools_first);
+                }
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        for sync in syncs {
+            let output = sync.wait_with_output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "round {round}: {stderr}");
+        }
+    }
 }

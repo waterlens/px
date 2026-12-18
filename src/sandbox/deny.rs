@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail, ensure};
 
 use crate::types::Result;
-use crate::util;
+use crate::{lock, util};
 
 /// Searched in addition to `PATH`, which the target can change at will.
 const SYSTEM_PATH: &str = if cfg!(target_os = "macos") {
@@ -64,9 +64,15 @@ pub fn resolve(entries: &[String], search: &[&OsStr]) -> Result<Vec<Denied>> {
                 "deny_executables: {} is not a file",
                 path.display()
             );
-            let found = Denied { path, real };
-            if !denied.contains(&found) {
-                denied.push(found);
+            // If `real` is a lock stub, also deny the `.px-orig.*` binary beside it.
+            let orig = lock::locked_pair(&real).map(|(orig, _)| Denied {
+                path: orig.clone(),
+                real: orig,
+            });
+            for found in [Some(Denied { path, real }), orig].into_iter().flatten() {
+                if !denied.contains(&found) {
+                    denied.push(found);
+                }
             }
         }
         if denied.len() == before {
@@ -186,6 +192,33 @@ mod tests {
         assert_eq!(
             resolve_in(&entries, path.to_str().unwrap()).unwrap(),
             Vec::new()
+        );
+    }
+
+    #[test]
+    fn the_program_of_a_locked_executable_is_denied_too() {
+        let dir = Dir::new("locked");
+        let stub = dir.program("a/px-locked");
+        fs::write(&stub, "#!/bin/sh\n# px-lock-v1\nexec /px __locked\n").unwrap();
+        let orig = dir.program("a/.px-orig.px-locked");
+        symlink(&stub, dir.0.join("b/px-locked")).unwrap();
+        let path = dir.0.join("b");
+        let denied = |path: &Path, real: &Path| Denied {
+            path: path.into(),
+            real: real.into(),
+        };
+        assert_eq!(
+            resolve_in(&["px-locked"], path.to_str().unwrap()).unwrap(),
+            [
+                denied(&dir.0.join("b/px-locked"), &stub),
+                denied(&orig, &orig)
+            ]
+        );
+        // Without `.px-orig.*` beside it, only the stub path is returned.
+        fs::remove_file(&orig).unwrap();
+        assert_eq!(
+            resolve_in(&[stub.to_str().unwrap()], "").unwrap(),
+            [denied(&stub, &stub)]
         );
     }
 

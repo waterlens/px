@@ -23,7 +23,7 @@ curl -fsSL https://raw.githubusercontent.com/waterlens/px/main/install.sh | sh -
 
 `--link mytool,other` 在 `px` 旁边创建这两个指向它的软链接，分别使用 `[targets.mytool]` 和 `[targets.other]`。同名的真实程序已经在那里时，脚本拒绝覆盖，也不做其他改动：先把它移到别处，把对应 target 的 `bin` 设为新路径，再重新运行。
 
-卸载：删除 `px`、指向它的软链接和配置目录。
+卸载：先运行 `px unlock` 还原已锁程序，再删除 `px`、指向 px 的软链接、配置目录和数据目录 `${XDG_DATA_HOME:-$HOME/.local/share}/px/`，并去掉 shell 启动文件中的 `px init`。
 
 `mihomo` 依次从 `PATH` 和 `~/.local/bin/mihomo` 查找。都没有时，从 GitHub 下载最新版到后者（需要 `curl` 和 `gzip`）。
 
@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/waterlens/px/main/install.sh | sh -
 
 ```sh
 # 1. 软链接：名字对应 [targets.mytool]，所有参数原样传给目标
-ln -s "$(command -v px)" ~/.local/bin/mytool   # 或安装时加 --link mytool
+px sync                  # 在影子目录为各目标建立指向 px 的软链接，见下文
 mytool --any --flags
 
 # 2. 环境变量指定目标（变量名由 target_env_vars 配置）
@@ -46,11 +46,61 @@ px --url 'anytls://password@example.com' --scheme socks5h -- git fetch
 
 `--url` 的内容会出现在 `ps` 中，临时节点建议改用 `PX_URL`。
 
-`PX_CONFIG` 指定配置文件，默认为 `${XDG_CONFIG_HOME:-$HOME/.config}/px/config.toml`（`XDG_CONFIG_HOME` 为空或相对路径时忽略）。`PX_VERBOSE=1` 在 stderr 输出调试信息。px 自身的输出只写 stderr（`--help` 和 `--version` 除外）。
+`PX_CONFIG` 指定配置文件，默认为 `${XDG_CONFIG_HOME:-$HOME/.config}/px/config.toml`（`XDG_CONFIG_HOME` 为空或相对路径时忽略）。`PX_VERBOSE=1` 在 stderr 输出调试信息。px 自身的输出只写 stderr（`--help`、`--version`、`px init` 脚本和 `px doctor` 报告除外）。
 
 退出码与目标程序一致；目标被信号终止时，px 也以同一信号结束。px 自身出错（含未知的目标名或节点名）返回 1，用法错误 2，程序不可执行 126，找不到程序 127。
 
 全部配置项见 [`config.example.toml`](config.example.toml)，内置模板见 [`assets/mihomo.yaml.tmpl`](assets/mihomo.yaml.tmpl)。自定义模板须把 `{{LISTEN_PORT}}` 用于 `mixed-port`、`port` 或 `socks-port`；写在 `listeners:` 里时 px 无法确认端口归属，会拒绝启动。只有 `socks-port` 时 `allow_ssh` 不能用，因为 ssh 经 HTTP `CONNECT` 连接。
+
+### 影子目录
+
+影子目录为 `${XDG_DATA_HOME:-$HOME/.local/share}/px/bin`（`XDG_DATA_HOME` 为空或相对路径时忽略）。`px sync` 在其中为每个 `shadow = true`（默认）的目标建立指向 px 的同名软链接，并清理多余软链接。目标名处已有普通文件或目录时保留不动，建完其余软链接后报错并以 1 退出。新建或改写的软链接优先指向 `PATH` 中的当前 px，不在 `PATH` 中则指向 px 自身；已指向当前 px 的软链接保持不动。px 换了位置后，重新运行 `px sync` 即可。
+
+`px init <shell>` 输出一段脚本，立即将影子目录置于 `PATH` 首位，并在每次显示提示符前检查：若 nvm、conda、direnv、`brew shellenv` 等把其他目录插到前面，就将影子目录移回首位并去重。检查只用 shell 内置命令，不改变上一条命令的退出码。加在 shell 启动文件末尾：
+
+```sh
+eval "$(px init bash)"   # ~/.bashrc
+eval "$(px init zsh)"    # ~/.zshrc
+px init fish | source    # ~/.config/fish/config.fish
+```
+
+放在末尾，是因为 zsh、fish 与 bash（5.1 起）按注册顺序运行提示符钩子，px 的钩子须排在其他修改 `PATH` 的钩子之后。不用影子目录时，也可以手动建软链接（`ln -s "$(command -v px)" ~/.local/bin/mytool`，或安装时加 `--link mytool`），放进 `PATH` 中排在真实程序之前的目录。只经 `PX_TARGET` 调用、不需要软链接的目标，设 `shadow = false`。
+
+### 文件锁
+
+影子目录只管 `PATH` 查找。脚本、定时任务或桌面快捷方式按绝对路径运行程序时会绕过影子目录，此时可给目标设 `lock = true` 并运行 `px lock`。
+
+`px lock` 先执行 `px sync`，再处理每个 `lock = true` 的目标：解析 `bin` 并顺着软链接找到真实程序，先在同目录建硬链接 `.px-orig.<文件名>`，再用原子交换把原路径换成锁桩。这样原路径始终存在，交换瞬间恰巧装上的新版本也不会丢失；原文件的 inode、权限、签名和文件名后缀均不变，指向原路径的入口软链接也保持原样。锁桩沿用原程序权限并加上执行位，内容共三行：
+
+```sh
+#!/bin/sh
+# px-lock-v1
+exec '/home/user/.local/bin/px' __locked '/opt/mytool/bin/mytool' '/opt/mytool/bin/.px-orig.mytool' "$@"
+```
+
+`px __locked` 向内核核实当前进程处于沙箱中（Linux 检查 `no_new_privs` 与 seccomp 过滤器，macOS 检查 Seatbelt 配置），不看 `PX_SANDBOX_ACTIVE` 等环境变量。核实通过才执行 `.px-orig.<文件名>`，否则说明原因并以 126 退出。因此在沙箱外直接运行已锁程序会被拒绝，经 px 启动则照常运行。
+
+Linux 命名空间模式下，px 在沙箱内将目标的 `.px-orig.<文件名>` 只读挂载回原路径盖住锁桩，`.px-orig.<文件名>` 本身也设为只读；目标在原路径看到的就是原程序，且无法修改。Linux 不使用命名空间时，以及在 macOS 上，没有挂载命名空间，沙箱内直接运行锁桩，由锁桩以原路径为 `argv[0]` 执行 `.px-orig.<文件名>`。目标再调用的其他已锁程序，在各种模式下都经各自的锁桩运行。
+
+包管理器升级时会用新版本覆盖锁桩。每次经 px 启动 `lock = true` 的目标前，以及运行 `px lock` 时，px 都会检查目标文件：若已被新版本覆盖，就把新版本换到 `.px-orig.<文件名>`，删去旧版本并写回锁桩；若锁桩所指的 px 已不存在或非当前运行的 px，也会重写锁桩。若锁桩仍指向当前 px，只是路径写法与当前 `PATH` 所得不同（如定时任务中的 `PATH`），则保持不动。
+
+`px lock <目标>...` 只锁指定目标，设了 `lock = false` 也会上锁。`px unlock <目标>...` 将指定目标移回原处；不带参数时，还原配置文件与 `${XDG_DATA_HOME:-$HOME/.local/share}/px/locks/locks.json` 记录中所有上锁文件，包括已从配置删去的目标。原路径上已是新版本时，`px unlock` 保留新版本，只删旧的 `.px-orig.<文件名>`。原路径被删、只剩 `.px-orig.<文件名>` 时，`px unlock` 将程序移回原处，`px lock` 则保留不动；仅当同一目标已在另一路径锁好（运行 `px lock` 或启动时），且记录中的旧路径已不存在或变为软链接、目录（如每个版本装为不同文件），px 才会清理旧处的 `.px-orig.<文件名>` 并输出提示。
+
+以下文件不上锁，`px lock` 仅给出警告，退出码仍为 0；启动时照常运行，只受影子目录保护：
+
+- macOS 应用包（`*.app/Contents/`）内的文件。
+- 属于其他用户的文件（如 `/usr/bin` 下的程序）。
+- 所在目录不可写或位于只读文件系统的文件（如 `/nix/store`）。
+- 路径非合法 UTF-8 的文件。
+- 多命令共用的文件：在入口目录或真实程序目录中（忽略 `.` 开头的隐藏项，以及与入口或真实程序同名的项），另有同一文件的可执行硬链接或软链接，或内容相同的可执行 `#!` 脚本（64 KiB 以内）；其他目录中的硬链接（如包管理器缓存）不影响上锁。例如 `bin/python3 -> ../lib/python3 -> python3.12` 可以上锁，若 `lib/` 下还有 `python -> python3.12` 则跳过。
+
+版本管理器的 shim 属于这类共用文件。遇到 shim 时，px 找出对应的版本管理器（脚本取 `exec` 后的绝对路径，二进制 shim 按常见目录布局查找），运行 `<管理器> which <命令>` 找到真实程序并上锁，shim 本身不动；解析不出独立的真实程序时跳过。
+
+### 自检
+
+`px doctor` 向 stdout 输出自检报告，每项标为 `OK`、`WARN`、`FAIL`、`OFF` 或 `NONE`；有 `FAIL` 时退出码为 1。自检不改动文件，也不下载 mihomo，仅在解析 shim 时运行版本管理器。
+
+全局检查配置文件（无法读取或解析为 `FAIL`；文件不存在，或含 `[nodes]` 且同组、其他用户有权限为 `WARN`）、影子目录是否排在 `PATH` 首位、能否找到 mihomo、沙箱模式（在沙箱内运行时 Linux 为 `WARN`，macOS 为 `FAIL`），以及 `allow_ssh` 与 `allow_tailscale`。随后逐个检查目标：`PATH` 中命中的首项是否为影子目录内指向当前 px 的软链接（未命中或为其他程序报 `FAIL`，不在影子目录或指向另一处 px 报 `WARN`）、`bin` 解析到的真实程序、文件锁状态（锁桩所指的 px 已不存在或非当前 px 时报 `WARN`，若同时设了 `lock = false` 不会自动更新则报 `FAIL`），以及 `PATH` 中的其他同名程序。
 
 ## Tailscale 与 ssh
 
@@ -120,6 +170,12 @@ px（父进程，不进沙箱）
 - 目标留在后台的子进程不会随 px 结束，但已经没有网络。
 - 需要内核支持 Landlock（5.13 起）。
 - px 被 `SIGKILL` 时会留下一个仅本人可读的临时目录，如果恰好在启动的一瞬间，其中还有节点链接；macOS 上 mihomo 和目标程序也会继续运行，需要手动结束。
+- **锁桩认的是沙箱，不是 px。** 内核只能确认进程受沙箱限制，无法区分沙箱由谁建立：Linux 上同时启用 `no_new_privs` 和 seccomp 过滤器的进程（如设了 `NoNewPrivileges` 与 `SystemCallFilter` 的 systemd 服务），以及 macOS 上带 Seatbelt 配置的进程（如 App Sandbox 应用），直接运行已锁程序都会放行。
+- Linux 不使用命名空间时以及 macOS 上，已锁程序读到的自身路径（如 `/proc/self/exe`）和脚本的 `$0` 都是 `.px-orig.<文件名>`，只有 `argv[0]` 是原路径。按自身路径找同目录文件的程序不受影响，按 `$0` 文件名决定行为的脚本则会出错。
+- Linux 命名空间模式下，沙箱内已锁程序的原路径与 `.px-orig.<文件名>` 均为只读挂载点，不能改写、删除或替换，程序在沙箱内自我更新会失败。
+- 解析版本管理器 shim 时，`px lock`、`px unlock`、`px doctor` 以及每次启动 `lock = true` 的目标前，都会运行 `<管理器> which <命令>`（设 `lock = false` 后启动时不再运行）。由于检出的管理器可能正是目标程序本身（如 shim 直接 `exec` 真实程序），该命令放在独立沙箱内执行：禁止任何 socket、禁止接触其他进程，macOS 上还禁止经 launchd、LaunchServices 或 Apple Event 启动程序；无法施加沙箱时拒绝运行。不过该进程仍能读写文件（如修改 shell 启动文件）。执行时 `PATH` 会去掉影子目录及该命令指向 px 的目录，标准输入为空，除标准输出管道外不继承 px 的文件描述符；超过 5 秒未返回则连同进程组一并终止，启动时遇到超时会给出警告。
+- 已锁路径若换成了锁桩以外的内容（无论是文件还是软链接），都按新版本处理：`px lock` 与下次启动会重新上锁（软链接则锁其指向的文件）并删去旧的 `.px-orig.<文件名>`，`px unlock` 则保留新内容、只删旧的 `.px-orig.<文件名>`。文件系统不支持原子交换时（Linux 为 `renameat2` 的 `RENAME_EXCHANGE`，macOS 为 `renamex_np` 的 `RENAME_SWAP`），与 `px lock`、`px unlock` 恰好同时装上的新版本仍可能被旧版本覆盖。
+- bash 5.1 之前（如 macOS 自带的 3.2），`px init` 的钩子排在已有提示符命令之前；其后运行的提示符命令若再修改 `PATH`，仍会把其他目录排到影子目录前面。
 
 ## 测试
 

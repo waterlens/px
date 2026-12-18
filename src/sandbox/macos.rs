@@ -37,6 +37,8 @@ fn rules(dir: &Path, denied: &[Denied]) -> Result<Vec<String>> {
         r#"(allow mach-lookup (global-name "com.apple.secd"))"#,
         r#"(allow mach-lookup (global-name "com.apple.security.agent"))"#,
         // Daemons that would resolve names or fetch URLs outside the sandbox.
+        // Keep these two and the three process-launch rules below in sync with
+        // `lock::probe`.
         r#"(deny mach-lookup (global-name "com.apple.dnssd.service"))"#,
         r#"(deny mach-lookup (global-name "com.apple.nsurlsessiond"))"#,
         // launchd and the desktop would start processes outside the sandbox.

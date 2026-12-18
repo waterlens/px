@@ -28,10 +28,14 @@ node_a = "hysteria2://password@example.com:20000-50000/"
 node_b = "anytls://password@example.com:443/?sni=example.com" # anytls 省略端口时自动补 :443
 node_c = "vless://uuid@example.com:443?encryption=none&security=reality&type=tcp#tag"
 
-# 创建名为 mytool 的软链接指向 px 即可使用：ln -s "$(command -v px)" ~/.local/bin/mytool
+# 运行 px sync 会在 ${XDG_DATA_HOME:-~/.local/share}/px/bin 下为各目标建立指向 px 的同名软链接；
+# 在 shell 启动文件末尾加入 eval "$(px init bash)"（zsh 换为 px init zsh，fish 用 px init fish | source），使该目录保持在 PATH 首位。
+# 也可手动建软链接，放入 PATH 中靠前的目录：ln -s "$(command -v px)" ~/.local/bin/mytool
 [targets.mytool]
 bin = "/usr/local/bin/mytool-real"   # 真实程序的路径，或在 PATH 中查找的命令名
 node = "node_b"                      # 可选：覆盖 default_node
 prepend_args = ["--no-daemon"]       # 可选：固定放在用户参数之前
 env = { MYTOOL_HOME = "/path" }      # 可选：仅对该目标注入的环境变量
 # allow_tailscale = false            # 可选：覆盖全局的 allow_tailscale，allow_ssh 同理
+# shadow = false                     # 可选：px sync 不为该目标建软链接，适合只经 PX_TARGET 调用的目标
+# lock = true                        # 可选：px lock 将真实程序移到同目录的 .px-orig.<文件名>，原处换成仅在沙箱内放行的锁桩，直接按绝对路径运行也会拦住；px unlock 还原

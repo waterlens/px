@@ -62,12 +62,51 @@ fn strings(items: &[&str]) -> Vec<String> {
 /// Read `$PX_CONFIG`, or else the optional
 /// `${XDG_CONFIG_HOME:-$HOME/.config}/px/config.toml`.
 pub fn load() -> Result<LoadedConfig> {
+    let (path, required) = file()?;
+    load_file(&path, required)
+}
+
+/// Config path and whether a missing file is an error.
+fn file() -> Result<(PathBuf, bool)> {
     match std::env::var_os(CONFIG_ENV).filter(|value| !value.is_empty()) {
-        Some(path) => load_file(&PathBuf::from(path), true),
+        Some(path) => Ok((PathBuf::from(path), true)),
         None => {
             let dir = config_home(std::env::var_os("XDG_CONFIG_HOME"), std::env::home_dir())?;
-            load_file(&dir.join("px/config.toml"), false)
+            Ok((dir.join("px/config.toml"), false))
         }
+    }
+}
+
+/// Best-effort `target_env_vars` fallback when full config loading fails,
+/// defaulting to `["PX_TARGET"]`.
+pub fn target_env_vars() -> Vec<String> {
+    let text = file()
+        .ok()
+        .and_then(|(path, _)| std::fs::read_to_string(path).ok());
+    target_env_vars_in(text.as_deref())
+}
+
+/// Extract `target_env_vars` even from a broken config: if the whole file does
+/// not parse as TOML, scan top-level lines before the first `[table]` header.
+fn target_env_vars_in(text: Option<&str>) -> Vec<String> {
+    let names = text.and_then(|text| match text.parse::<toml::Table>() {
+        Ok(table) => env_vars(&table),
+        Err(_) => text
+            .lines()
+            .take_while(|line| !line.trim_start().starts_with('['))
+            .filter_map(|line| line.parse::<toml::Table>().ok())
+            .find_map(|table| env_vars(&table)),
+    });
+    names.unwrap_or_else(|| Config::default().target_env_vars)
+}
+
+fn env_vars(table: &toml::Table) -> Option<Vec<String>> {
+    match table.get("target_env_vars")? {
+        toml::Value::Array(items) => items
+            .iter()
+            .map(|item| item.as_str().map(String::from))
+            .collect(),
+        _ => None,
     }
 }
 
@@ -85,23 +124,30 @@ fn config_home(xdg: Option<OsString>, home: Option<PathBuf>) -> Result<PathBuf> 
 fn load_file(path: &Path, required: bool) -> Result<LoadedConfig> {
     let path = std::path::absolute(path)
         .with_context(|| format!("cannot resolve config path {}", path.display()))?;
-    let config = match std::fs::read_to_string(&path) {
+    let (config, exists) = match std::fs::read_to_string(&path) {
         Ok(text) => {
-            parse(&text).map_err(|reason| anyhow!("invalid config {}: {reason}", path.display()))?
+            let config = parse(&text)
+                .map_err(|reason| anyhow!("invalid config {}: {reason}", path.display()))?;
+            (config, true)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound && !required => {
             util::verbose(format_args!(
                 "no config at {}, using defaults",
                 path.display()
             ));
-            Config::default()
+            (Config::default(), false)
         }
         Err(error) => {
             return Err(error).with_context(|| format!("cannot read config {}", path.display()));
         }
     };
     let dir = path.parent().unwrap_or(Path::new("/")).to_path_buf();
-    Ok(LoadedConfig { config, dir })
+    Ok(LoadedConfig {
+        config,
+        dir,
+        path,
+        exists,
+    })
 }
 
 /// The error is built by hand because `toml`'s own `Display` quotes the
@@ -167,6 +213,8 @@ mod tests {
         assert_eq!(target.prepend_args, ["--no-daemon"]);
         assert_eq!(target.env["MYTOOL_HOME"], "/path");
         assert_eq!((target.allow_tailscale, target.allow_ssh), (None, None));
+        // install.sh copies this as the initial config, so `lock` must default to false.
+        assert_eq!((target.shadow, target.lock), (true, false));
         assert!(!config.deny_executables.is_empty());
     }
 
@@ -192,6 +240,41 @@ mod tests {
         assert!(default.env.timezone.is_none() && default.env.locale.is_none());
         assert!(default.default_node.is_none() && default.mihomo_template.is_none());
         assert!(default.nodes.is_empty() && default.targets.is_empty());
+        let mytool = &example.targets["mytool"];
+        let bare = parse("[targets.t]\nbin = \"x\"\n").unwrap();
+        let bare = &bare.targets["t"];
+        assert_eq!((bare.shadow, bare.lock), (mytool.shadow, mytool.lock));
+    }
+
+    #[test]
+    fn targets_are_shadowed_and_unlocked_unless_set() {
+        let config = parse(
+            "[targets.plain]\nbin = \"a\"\n\
+             [targets.both]\nbin = \"b\"\nshadow = false\nlock = true\n\
+             [targets.same]\nbin = \"c\"\nshadow = true\nlock = false\n",
+        )
+        .unwrap();
+        let switches = |name: &str| {
+            let target = &config.targets[name];
+            (target.shadow, target.lock)
+        };
+        assert_eq!(switches("plain"), (true, false));
+        assert_eq!(switches("both"), (false, true));
+        assert_eq!(switches("same"), (true, false));
+        for wrong in [
+            "shadow = 1",
+            "shadow = \"false\"",
+            "lock = \"yes\"",
+            "lock = [true]",
+            "shadows = false",
+            "locked = true",
+            "Lock = true",
+        ] {
+            let target = format!("[targets.t]\nbin = \"a\"\n{wrong}");
+            assert!(parse(&target).is_err(), "{target}");
+        }
+        // Per target only.
+        assert!(parse("lock = true").is_err() && parse("shadow = false").is_err());
     }
 
     #[test]
@@ -288,13 +371,76 @@ mod tests {
     }
 
     #[test]
+    fn target_env_vars_are_read_from_a_config_that_does_not_load() {
+        let default = || Config::default().target_env_vars;
+        let names = |text: &str| target_env_vars_in(Some(text));
+        assert_eq!(target_env_vars_in(None), default());
+        // Missing or malformed key.
+        for text in [
+            "",
+            "target_env_vars = [\"MINE\"",
+            "target_env_vars = \"MINE\"",
+            "target_env_vars = [\"MINE\", 1]",
+            "target_env_vars = [[\"MINE\"]]",
+            "[env]\ntarget_env_vars = [\"MINE\"]",
+            "target_env_var = [\"MINE\"]",
+            // Inside a table rather than at the top level.
+            "[targets.x\ntarget_env_vars = [\"MINE\"]\n",
+            "a = [\n[env]\ntarget_env_vars = [\"MINE\"]\n",
+            // Multiline array in a broken file: single-line fallback skips it.
+            "target_env_vars = [\n  \"MINE\",\n]\n[targets.x\n",
+            "target_env_vars = \"MINE\"\n[targets.x\n",
+            "target_env_vars.x = [\"MINE\"]\n[targets.x\n",
+        ] {
+            assert_eq!(names(text), default(), "{text}");
+        }
+        // Broken TOML, with a valid single-line `target_env_vars` before any table.
+        for text in [
+            "target_env_vars = [\"MINE\", \"ALSO\"]\n[targets.x\n",
+            "default_node = \nTarget_env_vars = 1\ntarget_env_vars = [\"MINE\", \"ALSO\"] # mine\n",
+            "# px\r\n\"target_env_vars\" = [ \"MINE\", \"ALSO\" ]\r\n[targets.x\r\n",
+            "  target_env_vars=['MINE','ALSO']\nscheme = http\n",
+        ] {
+            assert!(text.parse::<toml::Table>().is_err(), "{text}");
+            assert_eq!(names(text), ["MINE", "ALSO"], "{text}");
+        }
+        // Valid TOML that fails `Config` validation.
+        for text in [
+            "target_env_vars = [\"MINE\", \"ALSO\"]\nbogus = 1\n",
+            "scheme = \"ftp\"\ntarget_env_vars = [\"MINE\", \"ALSO\"]\n",
+            "target_env_vars = [\"MINE\", \"ALSO\"]\n[targets.t]\nlock = \"yes\"\n",
+            "target_env_vars = [\"MINE\", \"ALSO\"]\nmask_paths = [\"/\"]\n",
+        ] {
+            assert!(parse(text).is_err(), "{text}");
+            assert_eq!(names(text), ["MINE", "ALSO"], "{text}");
+        }
+        assert_eq!(names("target_env_vars = []"), Vec::<String>::new());
+        assert_eq!(names(EXAMPLE), parse(EXAMPLE).unwrap().target_env_vars);
+    }
+
+    #[test]
     fn only_the_default_file_may_be_missing() {
         let path = Path::new("/nonexistent/px/config.toml");
         let loaded = load_file(path, false).unwrap();
         assert_eq!(loaded.dir, Path::new("/nonexistent/px"));
+        assert_eq!((loaded.path.as_path(), loaded.exists), (path, false));
         assert!(loaded.config.targets.is_empty());
         let error = format!("{:#}", load_file(path, true).unwrap_err());
         assert!(error.contains("/nonexistent/px/config.toml"), "{error}");
+    }
+
+    #[test]
+    fn a_file_that_was_read_exists() {
+        let dir = crate::tempdir::TempDir::new().unwrap();
+        dir.write("config.toml", b"[targets.t]\nbin = \"x\"\n")
+            .unwrap();
+        let path = dir.path().join("config.toml");
+        for required in [false, true] {
+            let loaded = load_file(&path, required).unwrap();
+            assert_eq!((&loaded.path, loaded.exists), (&path, true));
+            assert_eq!(loaded.dir, dir.path());
+            assert!(loaded.config.targets.contains_key("t"));
+        }
     }
 
     #[test]
@@ -321,6 +467,8 @@ mod tests {
         // Unit tests run in the package root.
         let loaded = load_file(Path::new("config.example.toml"), true).unwrap();
         assert_eq!(loaded.dir, manifest_dir);
+        assert_eq!(loaded.path, manifest_dir.join("config.example.toml"));
+        assert!(loaded.exists);
         let error = format!(
             "{:#}",
             load_file(&manifest_dir.join("Cargo.toml"), true).unwrap_err()

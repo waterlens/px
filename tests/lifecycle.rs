@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+use px::lock::locked_pair;
 
 const LINK: &str = "vless://secret-user@node.example.com:443?sni=front.example.com#tag";
 /// Far above anything px waits for, so that a hang fails the test.
@@ -23,7 +25,7 @@ const PATIENCE: Duration = Duration::from_secs(40);
 
 // ---------------------------------------------------------------- fixture
 
-/// A directory with a config, a fake mihomo and a `TMPDIR` for one px.
+/// A directory with a config, a fake mihomo, a `TMPDIR` and a home for one px.
 struct Fixture {
     dir: PathBuf,
 }
@@ -81,14 +83,78 @@ impl Fixture {
         path
     }
 
+    /// Create `opt/<name>` printing `version|$0|<args>|` and exiting with 3;
+    /// returns its canonical path.
+    fn program(&self, name: &str, version: &str) -> PathBuf {
+        let path = self.dir.join("opt").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let script = format!("#!/bin/sh\nprintf '%s|' {version} \"$0\" \"$@\"\necho\nexit 3\n");
+        common::write_program(&path, &script, 0o755);
+        path.canonicalize().unwrap()
+    }
+
+    /// Create identical shims `shims/tool` and `shims/other` backed by `mgr/mgr`.
+    /// `which <name>` runs `before` and prints `real`; `exec <name> ...` execs `real`.
+    /// Logs each call to `record/asked` and returns `shims/tool`.
+    fn shims(&self, real: &Path, before: &str) -> PathBuf {
+        let manager = self.dir.join("mgr/mgr");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{asked}'\ncase $1 in\n\
+             which) {before}; printf '%s\\n' '{real}' ;;\n\
+             exec) shift 2; exec '{real}' \"$@\" ;;\n*) exit 9 ;;\nesac\n",
+            asked = self.dir.join("record/asked").display(),
+            real = real.display(),
+        );
+        fs::create_dir_all(manager.parent().unwrap()).unwrap();
+        common::write_program(&manager, &script, 0o755);
+        let shim = format!(
+            "#!/bin/sh\nexec \"{}\" exec \"${{0##*/}}\" \"$@\"\n",
+            manager.display()
+        );
+        fs::create_dir_all(self.dir.join("shims")).unwrap();
+        for name in ["tool", "other"] {
+            common::write_program(&self.dir.join("shims").join(name), &shim, 0o755);
+        }
+        self.dir.join("shims/tool")
+    }
+
+    /// Append `[targets.<name>]` with `table` to `config.toml`.
+    fn add_target(&self, name: &str, table: &str) {
+        let mut config = fs::OpenOptions::new()
+            .append(true)
+            .open(self.dir.join("config.toml"))
+            .unwrap();
+        writeln!(config, "[targets.{name}]\n{table}").unwrap();
+    }
+
+    /// Invoke target `name` via a `bin/<name>` symlink to `px`.
+    fn target(&self, name: &str, args: &[&str]) -> Command {
+        let link = self.dir.join("bin").join(name);
+        if fs::symlink_metadata(&link).is_err() {
+            std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_px"), &link).unwrap();
+        }
+        self.command_as(&link, args)
+    }
+
+    fn run_target(&self, name: &str, args: &[&str]) -> Finished {
+        Running::new(&mut self.target(name, args)).finish()
+    }
+
     fn command(&self, args: &[&str]) -> Command {
         self.command_as(Path::new(env!("CARGO_BIN_EXE_px")), args)
     }
 
-    /// `px` is the binary or a link to it.
+    /// `px` is the binary or a symlink to it; `HOME` and `XDG_DATA_HOME` stay
+    /// inside the fixture directory.
     fn command_as(&self, px: &Path, args: &[&str]) -> Command {
         let mut command = Command::new(px);
-        for name in ["PX_NODE", "PX_URL", "PX_SANDBOX_ACTIVE", "PX_VERBOSE"] {
+        for name in [
+            "PX_NODE",
+            "PX_URL",
+            "PX_TARGET",
+            "PX_SANDBOX_ACTIVE",
+            "PX_VERBOSE",
+        ] {
             command.env_remove(name);
         }
         let path = std::env::var("PATH").unwrap();
@@ -96,6 +162,8 @@ impl Fixture {
             .args(args)
             .env("PX_CONFIG", self.dir.join("config.toml"))
             .env("TMPDIR", self.dir.join("tmp"))
+            .env("HOME", self.dir.join("home"))
+            .env("XDG_DATA_HOME", self.dir.join("data"))
             .env("PATH", format!("{}/bin:{path}", self.dir.display()))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -187,6 +255,55 @@ fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
         assert!(start.elapsed() < PATIENCE, "timeout: {what}");
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// Path of `.px-orig.<name>` beside `real`.
+fn orig_of(real: &Path) -> PathBuf {
+    let name = real.file_name().unwrap().to_str().unwrap();
+    real.with_file_name(format!(".px-orig.{name}"))
+}
+
+/// Expected stub script at `real` invoking `px`.
+fn stub_text(px: &Path, real: &Path) -> String {
+    format!(
+        "#!/bin/sh\n# px-lock-v1\nexec '{}' __locked '{}' '{}' \"$@\"\n",
+        px.display(),
+        real.display(),
+        orig_of(real).display()
+    )
+}
+
+/// Expected `$0` for a locked script invoked via `entry`: `entry` when Linux
+/// mount namespaces bind-mount the original over the stub, otherwise `.px-orig.<name>`.
+fn locked_dollar_zero(namespaces: bool, entry: &Path) -> PathBuf {
+    match cfg!(target_os = "linux") && namespaces && namespaces_available() {
+        true => entry.to_owned(),
+        false => orig_of(&entry.canonicalize().unwrap()),
+    }
+}
+
+/// Recursive snapshot of `(path, ino, mtime, content)` under `root`.
+fn tree(root: &Path) -> Vec<(PathBuf, u64, SystemTime, Vec<u8>)> {
+    let meta = fs::symlink_metadata(root).unwrap();
+    let content = match meta.is_file() {
+        true => fs::read(root).unwrap(),
+        false => Vec::new(),
+    };
+    let mut found = vec![(
+        root.to_owned(),
+        meta.ino(),
+        meta.modified().unwrap(),
+        content,
+    )];
+    if meta.is_dir() {
+        let entries = fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        let mut entries: Vec<_> = entries.collect();
+        entries.sort();
+        found.extend(entries.iter().flat_map(|entry| tree(entry)));
+    }
+    found
 }
 
 /// Collects a stream in the background.
@@ -945,6 +1062,547 @@ fn px_refuses_to_run_in_a_sandbox() {
     fixture.assert_clean();
 }
 
+/// With `lock = true`, the first run locks the binary and subsequent runs touch
+/// nothing on disk.
+#[test]
+fn the_first_start_locks_a_target_and_the_next_changes_nothing() {
+    for namespaces in [true, false] {
+        let fixture = Fixture::new(namespaces, "");
+        let real = fixture.program("tool", "v1");
+        fixture.add_target("tool", &format!("bin = '{}'\nlock = true", real.display()));
+        let orig = orig_of(&real);
+        let seen = locked_dollar_zero(namespaces, &real);
+        let expected = format!("v1|{}|a|b c|\n", seen.display());
+        let done = fixture.run_target("tool", &["a", "b c"]);
+        let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+        assert_eq!(outcome, (Some(3), &*expected, ""), "{done:?}");
+        assert_eq!(locked_pair(&real), Some((orig.clone(), real.clone())));
+        let record = fixture.dir.join("data/px/locks/locks.json");
+        let record: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(record).unwrap()).unwrap();
+        let files = serde_json::json!({ real.to_str().unwrap(): "tool" });
+        assert_eq!(record["files"], files);
+        assert!(!fixture.dir.join("home").exists());
+
+        let state = || ["opt", "data"].map(|dir| tree(&fixture.dir.join(dir)));
+        let before = state();
+        let done = fixture.run_target("tool", &["a", "b c"]);
+        let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+        assert_eq!(outcome, (Some(3), &*expected, ""), "{done:?}");
+        assert!(state() == before, "the second start changed files");
+        fixture.assert_clean();
+
+        // Direct execution outside `px` succeeds only if the process is already kernel-sandboxed.
+        let confined = px::sandbox::in_kernel_sandbox();
+        if confined {
+            eprintln!("SKIPPED for the refusal: this process is in a sandbox, which lets it pass");
+        }
+        for active in [None, Some("1")] {
+            let mut command = Command::new(&real);
+            command.arg("a").env_remove("PX_SANDBOX_ACTIVE");
+            command.envs(active.map(|value| ("PX_SANDBOX_ACTIVE", value)));
+            let output = command.stdin(Stdio::null()).output().unwrap();
+            if confined {
+                let expected = format!("v1|{}|a|\n", orig.display());
+                assert_eq!(output.stdout, expected.as_bytes(), "{output:?}");
+                assert_eq!(output.status.code(), Some(3), "{output:?}");
+            } else {
+                let refusal = format!("px: refusing to run {} outside", real.display());
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(stderr.starts_with(&refusal), "{output:?}");
+                assert_eq!(output.stdout, b"", "{output:?}");
+                assert_eq!(output.status.code(), Some(126), "{output:?}");
+            }
+        }
+    }
+}
+
+/// When an upgrade replaces the stub with a new binary, the next start locks
+/// the new version.
+#[test]
+fn a_new_version_is_locked_at_the_next_start() {
+    for namespaces in [true, false] {
+        let fixture = Fixture::new(namespaces, "");
+        let real = fixture.program("tool", "v1");
+        fixture.add_target("tool", &format!("bin = '{}'\nlock = true", real.display()));
+        let done = fixture.run_target("tool", &[]);
+        assert_eq!(done.status.code(), Some(3), "{done:?}");
+        let orig = orig_of(&real);
+        let v1 = fs::read(&orig).unwrap();
+
+        let new = fixture.program("tool.new", "v2");
+        let v2 = fs::read(&new).unwrap();
+        fs::rename(new, &real).unwrap();
+        assert_eq!(fs::read(&orig).unwrap(), v1);
+        let done = fixture.run_target("tool", &["x"]);
+        let seen = locked_dollar_zero(namespaces, &real);
+        let expected = format!("v2|{}|x|\n", seen.display());
+        let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+        assert_eq!(outcome, (Some(3), &*expected, ""), "{done:?}");
+        assert_eq!(locked_pair(&real), Some((orig.clone(), real.clone())));
+        assert_eq!(fs::read(&orig).unwrap(), v2);
+        fixture.assert_clean();
+    }
+}
+
+/// When an upgrade replaces the stub with a symlink to a new file, the next
+/// start locks the new file, removes the stale `.px-orig`, and stays unlockable.
+#[test]
+fn a_symlink_in_place_of_the_stub_leads_to_the_version_that_is_locked() {
+    for namespaces in [true, false] {
+        let fixture = Fixture::new(namespaces, "");
+        let real = fixture.program("tool", "v1");
+        fixture.add_target("tool", &format!("bin = '{}'\nlock = true", real.display()));
+        let done = fixture.run_target("tool", &[]);
+        assert_eq!(done.status.code(), Some(3), "{done:?}");
+        let new = fixture.program("v2/tool", "v2");
+        let program = fs::read(&new).unwrap();
+        let link = fixture.dir.join("opt/tool.new");
+        std::os::unix::fs::symlink("v2/tool", &link).unwrap();
+        fs::rename(&link, &real).unwrap();
+
+        let done = fixture.run_target("tool", &["x"]);
+        let seen = locked_dollar_zero(namespaces, &real);
+        let expected = format!("v2|{}|x|\n", seen.display());
+        let removed = format!(
+            "px: removed {}: {} has been updated since it was locked\n",
+            orig_of(&real).display(),
+            real.display()
+        );
+        let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+        assert_eq!(outcome, (Some(3), &*expected, &*removed), "{done:?}");
+        assert_eq!(locked_pair(&new), Some((orig_of(&new), new.clone())));
+        assert!(fs::symlink_metadata(orig_of(&real)).is_err());
+        assert_eq!(fs::read_link(&real).unwrap(), Path::new("v2/tool"));
+
+        let unlocked = fixture.run(&["unlock", "tool"]);
+        assert!(unlocked.status.success(), "{unlocked:?}");
+        assert_eq!(unlocked.stderr, format!("px: unlocked {}\n", new.display()));
+        assert_eq!(fs::read(&new).unwrap(), program);
+        let names = |dir: &str| {
+            let entries = fs::read_dir(fixture.dir.join(dir)).unwrap();
+            let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<_> = names.collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names("opt"), ["tool", "v2"]);
+        assert_eq!(names("opt/v2"), ["tool"]);
+        fixture.assert_clean();
+    }
+}
+
+#[test]
+fn a_target_locked_by_hand_starts_without_lock_true() {
+    for namespaces in [true, false] {
+        let fixture = Fixture::new(namespaces, "");
+        let real = fixture.program("tool", "v1");
+        fixture.add_target("tool", &format!("bin = '{}'", real.display()));
+        let locked = fixture.run(&["lock", "tool"]);
+        assert!(locked.status.success(), "{locked:?}");
+        let pair = Some((orig_of(&real), real.clone()));
+        assert_eq!(locked_pair(&real), pair, "{locked:?}");
+        let done = fixture.run_target("tool", &["x"]);
+        let seen = locked_dollar_zero(namespaces, &real);
+        let expected = format!("v1|{}|x|\n", seen.display());
+        assert_eq!(done.stdout, expected, "{done:?}");
+        assert_eq!(done.status.code(), Some(3), "{done:?}");
+        fixture.assert_clean();
+    }
+}
+
+#[test]
+fn a_start_without_a_lock_leaves_no_data_directory() {
+    both_modes("", |fixture| {
+        let real = fixture.program("tool", "v1");
+        fixture.add_target("tool", &format!("bin = '{}'", real.display()));
+        let done = fixture.run_target("tool", &[]);
+        assert_eq!(done.stdout, format!("v1|{}|\n", real.display()), "{done:?}");
+        assert_eq!(done.status.code(), Some(3), "{done:?}");
+        for dir in ["data", "home"] {
+            assert!(!fixture.dir.join(dir).exists(), "{dir}");
+        }
+    });
+}
+
+/// End-to-end `px init` layout: shadow directory first in `PATH`, resolving a
+/// bare `bin` name further down `PATH`.
+#[test]
+fn a_link_in_the_shadow_directory_starts_the_target() {
+    for namespaces in [true, false] {
+        let fixture = Fixture::new(namespaces, "");
+        let real = fixture.program("tool", "v1");
+        fixture.add_target("tool", "bin = 'tool'");
+        let synced = fixture.run(&["sync"]);
+        assert!(synced.status.success(), "{synced:?}");
+        let shadow = fixture.dir.join("data/px/bin");
+        let link = shadow.join("tool");
+        let px = Path::new(env!("CARGO_BIN_EXE_px")).canonicalize().unwrap();
+        assert_eq!(link.canonicalize().unwrap(), px);
+        let dirs = [shadow, fixture.dir.join("bin"), fixture.dir.join("opt")];
+        let rest = std::env::var_os("PATH").unwrap();
+        let path = std::env::join_paths(dirs.into_iter().chain(std::env::split_paths(&rest)));
+        let path = path.unwrap();
+        let entry = fixture.dir.join("opt/tool");
+        for locked in [false, true] {
+            if locked {
+                let mut lock = fixture.command(&["lock", "tool"]);
+                let done = Running::new(lock.env("PATH", &path)).finish();
+                assert!(done.status.success(), "{done:?}");
+                let pair = Some((orig_of(&real), real.clone()));
+                assert_eq!(locked_pair(&real), pair, "{done:?}");
+            }
+            let mut command = fixture.command_as(&link, &["x"]);
+            let done = Running::new(command.env("PATH", &path)).finish();
+            let seen = match locked {
+                true => locked_dollar_zero(namespaces, &entry),
+                false => entry.clone(),
+            };
+            let expected = format!("v1|{}|x|\n", seen.display());
+            assert_eq!(done.stdout, expected, "locked: {locked}, {done:?}");
+            assert_eq!(done.status.code(), Some(3), "locked: {locked}, {done:?}");
+        }
+        fixture.assert_clean();
+    }
+}
+
+/// Targets skipped by file locking (e.g. hard-linked binaries) still run
+/// silently without errors.
+#[test]
+fn a_target_that_cannot_be_locked_starts_without_a_word() {
+    both_modes("", |fixture| {
+        let real = fixture.program("tool", "v1");
+        fs::hard_link(&real, fixture.dir.join("opt/alias")).unwrap();
+        fixture.add_target("tool", &format!("bin = '{}'\nlock = true", real.display()));
+        let program = fs::read(&real).unwrap();
+        let done = fixture.run_target("tool", &["x"]);
+        let expected = format!("v1|{}|x|\n", real.display());
+        let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+        assert_eq!(outcome, (Some(3), &*expected, ""), "{done:?}");
+        assert_eq!(fs::read(&real).unwrap(), program);
+        assert!(fs::symlink_metadata(orig_of(&real)).is_err());
+        assert!(!fixture.dir.join("data").exists());
+
+        let mut command = fixture.target("tool", &[]);
+        let done = Running::new(command.env("PX_VERBOSE", "1")).finish();
+        let reason = "`tool` is not locked: shared by several commands (`alias` is the same file)";
+        assert!(done.stderr.contains(reason), "{done:?}");
+        assert_eq!(done.status.code(), Some(3), "{done:?}");
+    });
+}
+
+#[test]
+fn a_store_hard_linked_target_is_locked_and_covered_in_the_sandbox() {
+    for namespaces in [true, false] {
+        let fixture = Fixture::new(namespaces, "");
+        let vendor = fixture.dir.join("opt/vendor/mytool-linux-x64/mytool");
+        fs::create_dir_all(vendor.parent().unwrap()).unwrap();
+        let script = "#!/bin/sh\nif [ \"$1\" = run ]; then data=\"$2\"; shift 2; XDG_DATA_HOME=\"$data\" exec \"$@\"; fi\nprintf '%s|' v1 \"$0\" \"$@\"\necho\nexit 3\n";
+        common::write_program(&vendor, script, 0o755);
+        let vendor = vendor.canonicalize().unwrap();
+        let vendor_bytes = fs::read(&vendor).unwrap();
+        let vendor_ino = fs::metadata(&vendor).unwrap().ino();
+        fs::create_dir_all(fixture.dir.join("opt/pkg/bin")).unwrap();
+        let real = fixture.dir.join("opt/pkg/bin/mytool.exe");
+        fs::hard_link(&vendor, &real).unwrap();
+        let real = real.canonicalize().unwrap();
+        fs::create_dir_all(fixture.dir.join("opt/bin")).unwrap();
+        let entry = fixture.dir.join("opt/bin/mytool");
+        std::os::unix::fs::symlink("../pkg/bin/mytool.exe", &entry).unwrap();
+        fixture.add_target(
+            "mytool",
+            &format!("bin = '{}'\nlock = true", entry.display()),
+        );
+
+        let done = fixture.run_target("mytool", &["x"]);
+        let seen = locked_dollar_zero(namespaces, &entry);
+        assert_eq!(
+            done.stdout,
+            format!("v1|{}|x|\n", seen.display()),
+            "{done:?}"
+        );
+        assert_eq!(done.status.code(), Some(3), "{done:?}");
+        assert_eq!(locked_pair(&real), Some((orig_of(&real), real.clone())));
+        assert_eq!(fs::read(&vendor).unwrap(), vendor_bytes);
+        assert_eq!(fs::metadata(&vendor).unwrap().ino(), vendor_ino);
+
+        // Inside `mytool`'s own Linux mount-namespace sandbox, `.px-orig.mytool.exe`
+        // (`nlink == 2`) is bind-mounted over `mytool.exe` and must still be recognized
+        // as `Orig::Covered` (`Status::Locked` in `px doctor`, covered error in `px lock`).
+        if cfg!(target_os = "linux") && namespaces && namespaces_available() {
+            let px = env!("CARGO_BIN_EXE_px");
+            let data = fixture.dir.join("data");
+            let data = data.to_str().unwrap();
+            let doctor = fixture.run_target("mytool", &["run", data, px, "doctor"]);
+            assert!(
+                doctor
+                    .stdout
+                    .contains("  file_lock   OK    locked (stub -> .px-orig.mytool.exe)\n"),
+                "{doctor:?}"
+            );
+            let relock = fixture.run_target("mytool", &["run", data, px, "lock", "mytool"]);
+            assert_eq!(relock.status.code(), Some(1), "{relock:?}");
+            assert!(
+                relock.stderr.contains("px's sandbox shows the program at "),
+                "{relock:?}"
+            );
+        }
+
+        let unlocked = fixture.run(&["unlock", "mytool"]);
+        assert!(unlocked.status.success(), "{unlocked:?}");
+        assert_eq!(fs::read(&real).unwrap(), vendor_bytes);
+        assert_eq!(fs::metadata(&real).unwrap().ino(), vendor_ino);
+        fixture.assert_clean();
+    }
+}
+
+/// When `.px-orig.<name>` is missing behind a stub, `px` warns and fails at
+/// exec with exit code 127.
+#[test]
+fn a_damaged_lock_is_reported_and_fails_the_start() {
+    both_modes("", |fixture| {
+        let real = fixture.program("tool", "v1");
+        fixture.add_target("tool", &format!("bin = '{}'\nlock = true", real.display()));
+        let locked = fixture.run(&["lock", "tool"]);
+        assert!(locked.status.success(), "{locked:?}");
+        let orig = orig_of(&real);
+        fs::remove_file(&orig).unwrap();
+        let done = fixture.run_target("tool", &[]);
+        assert_eq!(done.status.code(), Some(127), "{done:?}");
+        assert_eq!(done.stdout, "", "{done:?}");
+        let lines: Vec<_> = done.stderr.lines().collect();
+        let [warning, error] = lines[..] else {
+            panic!("{done:?}");
+        };
+        let real = real.to_str().unwrap();
+        assert!(
+            warning.starts_with("px: warning: ") && warning.contains(real),
+            "{warning}"
+        );
+        assert!(warning.contains("missing"), "{warning}");
+        let failure = format!("px: cannot execute {}: ", orig.display());
+        assert!(error.starts_with(&failure), "{error}");
+    });
+}
+
+/// Starting a target renews a stub pointing to a different or deleted `px`,
+/// while leaving a stub pointing to another symlink of this `px` untouched.
+#[test]
+fn a_start_renews_a_stub_that_does_not_run_this_px() {
+    let px = Path::new(env!("CARGO_BIN_EXE_px")).canonicalize().unwrap();
+    for namespaces in [true, false] {
+        let fixture = Fixture::new(namespaces, "");
+        let real = fixture.program("tool", "v1");
+        fixture.add_target("tool", &format!("bin = '{}'\nlock = true", real.display()));
+        let seen = locked_dollar_zero(namespaces, &real);
+        let expected = format!("v1|{}|\n", seen.display());
+        let start = || {
+            let done = fixture.run_target("tool", &[]);
+            let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+            assert_eq!(outcome, (Some(3), &*expected, ""), "{done:?}");
+        };
+        let lock = |mut command: Command| {
+            let done = Running::new(&mut command).finish();
+            assert!(done.status.success(), "{done:?}");
+            fs::read_to_string(&real).unwrap()
+        };
+
+        // Symlink in `PATH` pointing to this same `px` binary.
+        let alias = fixture.dir.join("alias");
+        fs::create_dir(&alias).unwrap();
+        std::os::unix::fs::symlink(&px, alias.join("px")).unwrap();
+        let mut command = fixture.command(&["lock", "tool"]);
+        let path = std::env::var_os("PATH").unwrap();
+        let dirs = [alias.clone(), fixture.dir.join("bin")];
+        let path = std::env::join_paths(dirs.into_iter().chain(std::env::split_paths(&path)));
+        command.env("PATH", path.unwrap());
+        assert_eq!(lock(command), stub_text(&alias.join("px"), &real));
+        let state = || ["opt", "data"].map(|dir| tree(&fixture.dir.join(dir)));
+        let before = state();
+        start();
+        assert!(state() == before, "the start changed files");
+
+        // Separate copy of `px`, first live and then deleted.
+        let other = fixture.dir.join("other/px");
+        fs::create_dir(other.parent().unwrap()).unwrap();
+        let copied = Command::new("cp").arg(&px).arg(&other).status();
+        assert!(copied.unwrap().success());
+        for gone in [false, true] {
+            let written = lock(fixture.command_as(&other, &["lock", "tool"]));
+            assert!(written.contains("/other/px' __locked "), "{written}");
+            if gone {
+                fs::remove_file(&other).unwrap();
+            }
+            start();
+            assert_eq!(fs::read_to_string(&real).unwrap(), stub_text(&px, &real));
+        }
+        fixture.assert_clean();
+    }
+}
+
+/// `px` probes a version manager in a no-network sandbox and locks the
+/// underlying binary without modifying the shims.
+#[test]
+fn a_start_locks_the_program_behind_the_shim_of_a_version_manager() {
+    for namespaces in [true, false] {
+        let fixture = Fixture::new(namespaces, "");
+        let real = fixture.program("tool", "v1");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        fixture.helper("connect", &listener.local_addr().unwrap().to_string());
+        let connect = fixture.dir.join("bin/connect");
+        let before = format!("'{}' which > /dev/null 2>&1", connect.display());
+        let shim = fixture.shims(&real, &before);
+        fixture.add_target("tool", &format!("bin = '{}'\nlock = true", shim.display()));
+        let shims = tree(&fixture.dir.join("shims"));
+        // Confirm the helper can connect when run unsandboxed.
+        let outside = Command::new(&connect).arg("outside").output().unwrap();
+        assert!(outside.status.success(), "{outside:?}");
+        eventually("the connection from outside", || listener.accept().is_ok());
+
+        let done = fixture.run_target("tool", &["x"]);
+        let seen = locked_dollar_zero(namespaces, &real);
+        let expected = format!("v1|{}|x|\n", seen.display());
+        let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+        assert_eq!(outcome, (Some(3), &*expected, ""), "{done:?}");
+        assert_eq!(locked_pair(&real), Some((orig_of(&real), real.clone())));
+        assert!(
+            tree(&fixture.dir.join("shims")) == shims,
+            "the shims changed"
+        );
+        let asked = fixture.record("asked").unwrap();
+        assert_eq!(asked, "which tool\nexec tool x\n");
+        let tried = fixture.record("connect").unwrap();
+        assert_eq!(tried, "outside: connected\nwhich: refused\n");
+        let error = listener.accept().expect_err("the manager got through");
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        fixture.assert_clean();
+    }
+}
+
+/// If a version manager hangs, `px` kills its process group after the timeout,
+/// warns on stderr, and still runs the target.
+#[test]
+fn a_start_goes_on_without_a_manager_that_does_not_answer() {
+    // Test one mode only because the timeout takes 5s.
+    let fixture = Fixture::new(false, "");
+    let real = fixture.program("tool", "v1");
+    let late = fixture.dir.join("record/late");
+    let hang = format!("(sleep 6; : > '{}') & exec sleep 60", late.display());
+    let shim = fixture.shims(&real, &hang);
+    fixture.add_target("tool", &format!("bin = '{}'\nlock = true", shim.display()));
+    let start = Instant::now();
+    let done = fixture.run_target("tool", &["x"]);
+    assert!(start.elapsed() >= Duration::from_secs(5), "{done:?}");
+    thread::sleep(Duration::from_secs(8).saturating_sub(start.elapsed()));
+    assert_eq!(fixture.record("late"), None, "the manager's child lived on");
+    let warning = format!(
+        "px: warning: `{} which tool` did not answer within 5s and was stopped; \
+         with `lock = false` for `tool`, a start does not ask it\n",
+        fixture.dir.join("mgr/mgr").display()
+    );
+    let expected = format!("v1|{}|x|\n", real.display());
+    let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+    assert_eq!(outcome, (Some(3), &*expected, &*warning), "{done:?}");
+    assert_eq!(locked_pair(&real), None);
+    assert_eq!(
+        fixture.record("asked").unwrap(),
+        "which tool\nexec tool x\n"
+    );
+    fixture.assert_clean();
+}
+
+/// If the stub at `real` was deleted (e.g. on package removal) while `.px-orig`
+/// remains, starting fails with a `px unlock` recovery hint and modifies nothing.
+#[test]
+fn a_start_leaves_a_lock_whose_stub_is_gone_as_it_is() {
+    for namespaces in [true, false] {
+        let fixture = Fixture::new(namespaces, "");
+        let real = fixture.program("tool", "v1");
+        let program = fs::read(&real).unwrap();
+        fixture.add_target("tool", &format!("bin = '{}'\nlock = true", real.display()));
+        let done = fixture.run_target("tool", &[]);
+        assert_eq!(done.status.code(), Some(3), "{done:?}");
+        let orig = orig_of(&real);
+        fs::remove_file(&real).unwrap();
+
+        let state = || ["opt", "data"].map(|dir| tree(&fixture.dir.join(dir)));
+        let before = state();
+        let done = fixture.run_target("tool", &[]);
+        assert_eq!(done.status.code(), Some(127), "{done:?}");
+        assert_eq!(done.stdout, "", "{done:?}");
+        let failed = format!("px: cannot execute {}: ", real.display());
+        let advice = format!(
+            "; its program is at {}, `px unlock tool` puts it back\n",
+            orig.display()
+        );
+        let lines = done.stderr.lines().count();
+        let said = done.stderr.starts_with(&failed) && done.stderr.ends_with(&advice);
+        assert!(lines == 1 && said, "{done:?}");
+        assert!(state() == before, "the start changed files");
+
+        let unlocked = fixture.run(&["unlock", "tool"]);
+        assert!(unlocked.status.success(), "{unlocked:?}");
+        let restored = format!("px: put {} back from {}\n", real.display(), orig.display());
+        assert_eq!(unlocked.stderr, restored);
+        assert_eq!(fs::read(&real).unwrap(), program);
+        assert!(fs::symlink_metadata(&orig).is_err());
+        // After `px unlock`, the next start locks the restored binary again.
+        let done = fixture.run_target("tool", &[]);
+        let seen = locked_dollar_zero(namespaces, &real);
+        assert_eq!(done.stdout, format!("v1|{}|\n", seen.display()), "{done:?}");
+        assert_eq!(locked_pair(&real), Some((orig, real.clone())));
+        fixture.assert_clean();
+    }
+}
+
+/// When a bare `bin` resolves to a fallback entry in `PATH` after the primary
+/// stub disappears, locking the fallback cleans up the orphaned `.px-orig`.
+#[test]
+fn a_start_that_locks_another_copy_removes_what_the_first_left() {
+    for namespaces in [true, false] {
+        let fixture = Fixture::new(namespaces, "");
+        let first = fixture.program("first/tool", "first");
+        let second = fixture.program("second/tool", "second");
+        fixture.add_target("tool", "bin = 'tool'\nlock = true");
+        let rest = std::env::var_os("PATH").unwrap();
+        let dirs = ["bin", "opt/first", "opt/second"].map(|dir| fixture.dir.join(dir));
+        let path = std::env::join_paths(dirs.into_iter().chain(std::env::split_paths(&rest)));
+        let path = path.unwrap();
+        let run = || {
+            let mut command = fixture.target("tool", &[]);
+            Running::new(command.env("PATH", &path)).finish()
+        };
+        let done = run();
+        let seen = locked_dollar_zero(namespaces, &fixture.dir.join("opt/first/tool"));
+        assert_eq!(
+            done.stdout,
+            format!("first|{}|\n", seen.display()),
+            "{done:?}"
+        );
+        assert!(locked_pair(&first).is_some());
+        fs::remove_file(&first).unwrap();
+
+        let done = run();
+        let seen = locked_dollar_zero(namespaces, &fixture.dir.join("opt/second/tool"));
+        let expected = format!("second|{}|\n", seen.display());
+        let removed = format!(
+            "px: removed {}: {} is gone\n",
+            orig_of(&first).display(),
+            first.display()
+        );
+        let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+        assert_eq!(outcome, (Some(3), &*expected, &*removed), "{done:?}");
+        assert_eq!(
+            locked_pair(&second),
+            Some((orig_of(&second), second.clone()))
+        );
+        let left = fs::read_dir(fixture.dir.join("opt/first")).unwrap();
+        assert_eq!(left.count(), 0);
+        fixture.assert_clean();
+    }
+}
+
 // ---------------------------------------------------------------- helpers
 
 /// Not a test: the programs that `Fixture::helper` puts in `PATH`.
@@ -960,6 +1618,7 @@ fn helper() {
         "count-interrupts" => count_interrupts(),
         "loopback" => loopback(),
         "probe" => probe(),
+        "connect" => connect(),
         _ => panic!("{role}"),
     }
 }
@@ -1296,6 +1955,20 @@ fn probe() {
             std::process::exit(1);
         }
     }
+}
+
+/// Record whether connecting to `PX_TEST_BEHAVIOUR` succeeded under label `PX_TEST_ARGS`.
+fn connect() {
+    let record = PathBuf::from(std::env::var("PX_TEST_RECORD").unwrap());
+    let reached = TcpStream::connect(std::env::var("PX_TEST_BEHAVIOUR").unwrap()).is_ok();
+    let caller = std::env::var("PX_TEST_ARGS").unwrap();
+    let outcome = if reached { "connected" } else { "refused" };
+    let mut notes = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(record.join("connect"))
+        .unwrap();
+    writeln!(notes, "{caller}: {outcome}").unwrap();
 }
 
 fn open_pty() -> (fs::File, OwnedFd) {

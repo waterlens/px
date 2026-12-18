@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, ensure};
 
 use crate::types::{Plan, Result};
-use crate::util;
+use crate::{lock, util};
 
 /// Whatever the sandbox is, these may not be reached: systemd and D-Bus start
 /// processes on request, resolvers send DNS queries (glibc asks them by itself).
@@ -68,6 +68,10 @@ pub fn resolve(paths: &[PathBuf], dir: &Path) -> Result<BTreeMap<PathBuf, bool>>
             dir.display()
         );
         let is_dir = real.is_dir();
+        // Masking a lock stub must also mask the `.px-orig.*` binary beside it.
+        if let Some((orig, _)) = lock::locked_pair(&real) {
+            found.insert(orig, false);
+        }
         found.insert(real, is_dir);
     }
     // Sorted, so a directory comes before everything in it.
@@ -181,6 +185,24 @@ mod tests {
             dir.resolve(&["link", "link/file"]).unwrap(),
             [("outer/inner".into(), true)]
         );
+    }
+
+    #[test]
+    fn the_program_of_a_hidden_lock_stub_is_hidden_too() {
+        let dir = Dir::new("locked");
+        fs::write(
+            dir.0.join("tool"),
+            "#!/bin/sh\n# px-lock-v1\nexec /px __locked\n",
+        )
+        .unwrap();
+        fs::write(dir.0.join(".px-orig.tool"), "program").unwrap();
+        symlink("tool", dir.0.join("link")).unwrap();
+        assert_eq!(
+            dir.resolve(&["link"]).unwrap(),
+            [(".px-orig.tool".into(), false), ("tool".into(), false)]
+        );
+        fs::remove_file(dir.0.join(".px-orig.tool")).unwrap();
+        assert_eq!(dir.resolve(&["link"]).unwrap(), [("tool".into(), false)]);
     }
 
     #[test]

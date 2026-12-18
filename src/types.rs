@@ -14,6 +14,8 @@ pub const ENTER_SANDBOX: &str = "__enter-sandbox";
 pub const BRIDGE: &str = "__bridge";
 /// Hidden subcommand: ssh's `ProxyCommand`, stdin/stdout <-> mihomo.
 pub const CONNECT: &str = "__connect";
+/// Hidden subcommand: entry point for lock stubs (`<locked path> <original> <args...>`).
+pub const LOCKED: &str = "__locked";
 /// Set to `1` for everything running inside a px sandbox.
 pub const ACTIVE_ENV: &str = "PX_SANDBOX_ACTIVE";
 pub const CONFIG_ENV: &str = "PX_CONFIG";
@@ -121,6 +123,17 @@ pub struct Target {
     pub allow_tailscale: Option<bool>,
     #[serde(default)]
     pub allow_ssh: Option<bool>,
+    /// Create a `<name> -> px` symlink in the shadow directory during `px sync`.
+    #[serde(default = "enabled")]
+    pub shadow: bool,
+    /// Replace the target binary with a sandbox-only stub (`px lock`) and
+    /// refresh it when px launches the target.
+    #[serde(default)]
+    pub lock: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 /// `config.toml`. Unknown keys are errors: a typo must not silently weaken
@@ -152,6 +165,10 @@ pub struct Config {
 pub struct LoadedConfig {
     pub config: Config,
     pub dir: PathBuf,
+    /// Resolved absolute path of the config file (even if absent).
+    pub path: PathBuf,
+    /// Whether `path` existed on disk (`false` when falling back to defaults).
+    pub exists: bool,
 }
 
 /// What the command line asked for.
@@ -160,6 +177,20 @@ pub enum Action {
     /// `--help` / `--version`: text for stdout, exit 0.
     Print(String),
     Run(Invocation),
+    Sync,
+    Init(Shell),
+    /// Validated `[targets]` names; empty when none were given on the CLI.
+    Lock(Vec<String>),
+    Unlock(Vec<String>),
+    Doctor,
+}
+
+/// Shell supported by `px init`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shell {
+    Fish,
+    Zsh,
+    Bash,
 }
 
 /// One program to run. Arguments are raw `OsString`s and are never re-parsed.
@@ -174,6 +205,10 @@ pub struct Invocation {
     pub env: BTreeMap<String, String>,
     /// True for `[targets]` entries, false for `px -- cmd`.
     pub is_target: bool,
+    /// Key in `[targets]`, when `is_target` is true.
+    pub target: Option<String>,
+    /// `target.lock`.
+    pub lock: bool,
     /// `--url`, highest priority.
     pub url: Option<String>,
     /// `--node`.
@@ -203,6 +238,11 @@ pub struct Plan {
     pub allow_ssh: bool,
     pub deny_executables: Vec<String>,
     pub mask_paths: Vec<PathBuf>,
+    /// `(original, stub)` pairs for locked binaries. In Linux mount namespaces
+    /// `original` is bind-mounted read-only over `stub`; otherwise the stub
+    /// execs `original` itself.
+    #[serde(default)]
+    pub restore_mounts: Vec<(PathBuf, PathBuf)>,
     /// Linux only: how the child is isolated. `None` on macOS.
     pub linux: Option<LinuxPlan>,
 }

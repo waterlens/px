@@ -14,7 +14,7 @@ use crate::mihomo::Mihomo;
 use crate::signals::{self, Interrupted, Received, Signals};
 use crate::tempdir::TempDir;
 use crate::types::{self, Invocation, LISTEN_HOST, LoadedConfig, Outcome, Plan, Result};
-use crate::{cli, node, template, util};
+use crate::{cli, lock, node, template, util};
 
 /// Run the target behind its own mihomo. Everything is cleaned up on return.
 pub fn run(invocation: Invocation, loaded: LoadedConfig) -> Result<Outcome> {
@@ -29,13 +29,17 @@ pub fn run(invocation: Invocation, loaded: LoadedConfig) -> Result<Outcome> {
 }
 
 fn supervise(invocation: &Invocation, loaded: &LoadedConfig, signals: &Signals) -> Result<Outcome> {
+    // Neither mihomo nor the target could get a profile of its own.
     #[cfg(target_os = "macos")]
     anyhow::ensure!(
-        !in_a_sandbox(),
+        !crate::sandbox::in_kernel_sandbox(),
         "cannot run inside a sandbox: macOS gives a process only one"
     );
     let config = &loaded.config;
-    let program = cli::resolve_program(invocation)?;
+    let program =
+        cli::resolve_program(invocation).map_err(|error| lock::explain(error, invocation))?;
+    // May spawn a version manager to probe shims; run before mihomo or worker threads.
+    let restore_mounts = lock::prepare(invocation, &program);
     let link = node::select(invocation, config, &|name| std::env::var_os(name))?;
     let allow_tailscale = invocation.allow_tailscale.unwrap_or(config.allow_tailscale);
     let template = template::load(loaded, allow_tailscale)?;
@@ -61,6 +65,7 @@ fn supervise(invocation: &Invocation, loaded: &LoadedConfig, signals: &Signals) 
         allow_ssh: invocation.allow_ssh.unwrap_or(config.allow_ssh),
         deny_executables: config.deny_executables.clone(),
         mask_paths: config.mask_paths.clone(),
+        restore_mounts,
         #[cfg(target_os = "linux")]
         linux: Some(isolation.plan),
         #[cfg(not(target_os = "linux"))]
@@ -97,18 +102,6 @@ fn supervise(invocation: &Invocation, loaded: &LoadedConfig, signals: &Signals) 
     }
     util::verbose(format_args!("started {} (pid {child})", program.display()));
     watch(child, &mut mihomo, signals)
-}
-
-/// If so, neither mihomo nor the target could get a profile of its own.
-#[cfg(target_os = "macos")]
-fn in_a_sandbox() -> bool {
-    unsafe extern "C" {
-        /// Not in any header, but exported for as long as there has been a sandbox.
-        fn sandbox_check(pid: libc::pid_t, operation: *const libc::c_char, filter: i32, ...)
-        -> i32;
-    }
-    // SAFETY: without an operation it only asks whether there is a profile.
-    unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) == 1 }
 }
 
 /// Wait for the target while passing on signals, stops and continues.

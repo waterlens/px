@@ -234,6 +234,8 @@ mod tests {
                 ..Config::default()
             },
             dir: env!("CARGO_MANIFEST_DIR").into(),
+            path: concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml").into(),
+            exists: false,
         };
         load(&loaded, allow_tailscale)
     }

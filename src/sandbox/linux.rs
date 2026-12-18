@@ -26,7 +26,7 @@ use nono::{NamespaceProbe, NamespaceSpec, Sandbox, SeccompOpts};
 
 use super::{Env, capabilities, deny, deny::Denied, prepend_path, redirect_ssh};
 use crate::types::{LinuxPlan, Plan, Result};
-use crate::{ssh, util};
+use crate::{lock, ssh, util};
 
 pub use bridge::run_bridge;
 pub use broker::serve_connect_broker;
@@ -77,7 +77,8 @@ pub(super) fn isolate(
             } else {
                 Vec::new()
             };
-            enter_namespaces(plan.port, dir, denied, &resolved, &ssh, supervisor)?;
+            let restore = &plan.restore_mounts;
+            enter_namespaces(plan.port, dir, denied, &resolved, &ssh, restore, supervisor)?;
             Ok((env, None))
         }
         LinuxPlan::Host { control } => {
@@ -94,6 +95,7 @@ fn enter_namespaces(
     denied: &[Denied],
     hidden: &BTreeMap<PathBuf, bool>,
     ssh: &[(PathBuf, PathBuf)],
+    restore: &[(PathBuf, PathBuf)],
     supervisor: i32,
 ) -> Result<()> {
     let empty = hide::Covers::create(dir)?;
@@ -130,6 +132,16 @@ fn enter_namespaces(
         ssh.iter().any(|(_, covered)| path.starts_with(covered))
             && fs::symlink_metadata(path).is_err()
     };
+    // Bind-mount each locked binary read-only over its stub (and over itself)
+    // so the target sees the real binary and cannot modify either path. Done
+    // before denied and hidden masks so those still win if they overlap.
+    for (orig, locked) in restore.iter().filter(|(_, locked)| !gone(locked)) {
+        // Re-verify in case `px unlock` or an upgrade ran after planning.
+        if lock::locked_pair(locked).is_some_and(|(now, _)| now == *orig) {
+            mask(orig, locked)?;
+            mask(orig, orig)?;
+        }
+    }
     let denied: BTreeSet<&Path> = denied.iter().map(|denied| denied.real.as_path()).collect();
     for path in denied.into_iter().filter(|path| !gone(path)) {
         mask(deny::blocker()?, path)?;

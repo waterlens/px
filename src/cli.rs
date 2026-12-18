@@ -3,13 +3,13 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::anyhow;
 
 use crate::node::hide_link;
-use crate::types::{Action, Config, Invocation, Result, Scheme, Target};
+use crate::paths::{self, is_this_binary};
+use crate::types::{Action, Config, Invocation, Result, Scheme, Shell, Target};
 use crate::util::{exec_error, exit_error, is_executable, which_all};
 
 const HELP: &str = "\
@@ -20,9 +20,19 @@ Usage:
   px [OPTIONS] -- <COMMAND> [ARGS...]   wrap any command
   PX_TARGET=<TARGET> px [ARGS...]       run a configured target
   <TARGET> [ARGS...]                    same, where <TARGET> is a symlink to px
+  px sync                               link targets to px in the shadow
+                                        directory and remove stale links
+  px init <fish|zsh|bash>               print shell code that keeps the shadow
+                                        directory first in PATH
+  px lock [TARGET...]                   sync, then replace each target binary
+                                        with a stub that only runs inside a px
+                                        sandbox (default: `lock = true`)
+  px unlock [TARGET...]                 restore locked binaries (default: all)
+  px doctor                             check px and each target
 
-The last two pass every argument to the target unchanged. A target is a
-[targets.<name>] entry of the config file.
+Running a target passes every argument to it unchanged. A target is a
+[targets.<name>] entry of the config file. The shadow directory is
+${XDG_DATA_HOME:-~/.local/share}/px/bin.
 
 Options:
   -n, --node <NAME>      node from [nodes] to use
@@ -58,8 +68,8 @@ pub fn route(
         let path = Path::new(argv0);
         // The stem is only a fallback, so that `python3.12` can be a target.
         for name in [path.file_name(), path.file_stem()].into_iter().flatten() {
-            if let Some(target) = find_target(name, config) {
-                return Ok(run_target(target, args));
+            if let Some((name, target)) = find_target(name, config) {
+                return Ok(run_target(name, target, args));
             }
         }
         return Err(unknown_target(path.file_name().unwrap_or(argv0), config));
@@ -75,7 +85,7 @@ pub fn route(
         .find_map(|name| env(name).filter(|value| !value.is_empty()));
     if let Some(name) = name {
         return match find_target(&name, config) {
-            Some(target) => Ok(run_target(target, args)),
+            Some((name, target)) => Ok(run_target(name, target, args)),
             None => Err(unknown_target(&name, config)),
         };
     }
@@ -84,12 +94,73 @@ pub fn route(
         Some("-V" | "--version") => {
             Ok(Action::Print(format!("px {}\n", env!("CARGO_PKG_VERSION"))))
         }
+        Some("sync") => no_arguments("sync", &args[1..]).map(|()| Action::Sync),
+        Some("init") => shell(&args[1..]).map(Action::Init),
+        Some("lock") => target_names("lock", &args[1..], config).map(Action::Lock),
+        Some("unlock") => target_names("unlock", &args[1..], config).map(Action::Unlock),
+        Some("doctor") => no_arguments("doctor", &args[1..]).map(|()| Action::Doctor),
         _ => Err(usage(&problem)),
     }
 }
 
-fn find_target<'a>(name: &OsStr, config: &'a Config) -> Option<&'a Target> {
-    config.targets.get(name.to_str()?)
+fn no_arguments(command: &str, rest: &[OsString]) -> Result<()> {
+    match rest {
+        [] => Ok(()),
+        _ => Err(usage_of(
+            &format!("`px {command}` takes no arguments"),
+            command,
+        )),
+    }
+}
+
+fn shell(rest: &[OsString]) -> Result<Shell> {
+    const FORM: &str = "init <fish|zsh|bash>";
+    reject_options("init", rest, FORM)?;
+    let problem = match rest {
+        [word] => match word.to_str() {
+            Some("fish") => return Ok(Shell::Fish),
+            Some("zsh") => return Ok(Shell::Zsh),
+            Some("bash") => return Ok(Shell::Bash),
+            _ => format!(
+                "unknown shell `{}` for `px init`",
+                hide_link(&word.to_string_lossy())
+            ),
+        },
+        [] => "`px init` needs the name of a shell".into(),
+        _ => "`px init` takes the name of one shell".into(),
+    };
+    Err(usage_of(&problem, FORM))
+}
+
+/// Validate target names in `rest` and deduplicate them in order.
+fn target_names(command: &str, rest: &[OsString], config: &Config) -> Result<Vec<String>> {
+    reject_options(command, rest, &format!("{command} [TARGET...]"))?;
+    let mut names: Vec<String> = Vec::new();
+    for arg in rest {
+        let (name, _) = find_target(arg, config).ok_or_else(|| unknown_target(arg, config))?;
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    Ok(names)
+}
+
+/// No subcommand takes options; treat any leading `-` as an unknown option.
+fn reject_options(command: &str, rest: &[OsString], form: &str) -> Result<()> {
+    match rest.iter().find(|arg| arg.as_bytes().starts_with(b"-")) {
+        Some(option) => Err(usage_of(
+            &format!(
+                "unknown option `{}` for `px {command}`",
+                hide_link(&option.to_string_lossy())
+            ),
+            form,
+        )),
+        None => Ok(()),
+    }
+}
+
+fn find_target<'a>(name: &OsStr, config: &'a Config) -> Option<(&'a String, &'a Target)> {
+    config.targets.get_key_value(name.to_str()?)
 }
 
 fn unknown_target(name: &OsStr, config: &Config) -> anyhow::Error {
@@ -105,7 +176,7 @@ fn unknown_target(name: &OsStr, config: &Config) -> anyhow::Error {
     )
 }
 
-fn run_target(target: &Target, args: Vec<OsString>) -> Action {
+fn run_target(name: &str, target: &Target, args: Vec<OsString>) -> Action {
     let bin = target.bin.as_os_str();
     Action::Run(Invocation {
         program: bin.into(),
@@ -118,6 +189,8 @@ fn run_target(target: &Target, args: Vec<OsString>) -> Action {
             .collect(),
         env: target.env.clone(),
         is_target: true,
+        target: Some(name.into()),
+        lock: target.lock,
         target_node: target.node.clone(),
         allow_tailscale: target.allow_tailscale,
         allow_ssh: target.allow_ssh,
@@ -126,9 +199,13 @@ fn run_target(target: &Target, args: Vec<OsString>) -> Action {
 }
 
 fn usage(problem: &str) -> anyhow::Error {
+    usage_of(problem, "[OPTIONS] -- <COMMAND> [ARGS...]")
+}
+
+fn usage_of(problem: &str, form: &str) -> anyhow::Error {
     exit_error(
         2,
-        format!("{problem}\nusage: px [OPTIONS] -- <COMMAND> [ARGS...]   (see `px --help`)"),
+        format!("{problem}\nusage: px {form}   (see `px --help`)"),
     )
 }
 
@@ -217,13 +294,11 @@ fn explicit(options: &Options, command: &[OsString]) -> Result<Action> {
 /// other is looked up in `PATH`.
 pub fn resolve_program(invocation: &Invocation) -> Result<PathBuf> {
     let name = &invocation.program;
-    // A target usually has the same name as the px symlink that selects it.
-    // Executing that symlink would lead straight back here, forever.
-    let is_self = |path: &Path| invocation.is_target && is_this_binary(path);
-
+    // A target usually shares the name of the px symlink that invokes it;
+    // resolving back to px or the shadow directory would loop forever.
     if name.as_bytes().contains(&b'/') {
         let path = PathBuf::from(name);
-        if is_self(&path) {
+        if invocation.is_target && is_this_binary(&path) {
             return Err(exit_error(
                 126,
                 format!(
@@ -245,20 +320,16 @@ pub fn resolve_program(invocation: &Invocation) -> Result<PathBuf> {
     }
 
     let path = std::env::var_os("PATH").unwrap_or_default();
-    which_all(name, &path)
-        .find(|candidate| !is_self(candidate))
-        .ok_or_else(|| {
-            exit_error(
-                127,
-                format!("command not found: {}", hide_link(&name.to_string_lossy())),
-            )
-        })
-}
-
-/// Same file, through any chain of symlinks or hard links.
-fn is_this_binary(path: &Path) -> bool {
-    let id = |path: &Path| path.metadata().ok().map(|meta| (meta.dev(), meta.ino()));
-    std::env::current_exe().is_ok_and(|exe| id(&exe).is_some() && id(&exe) == id(path))
+    let found = match invocation.is_target {
+        true => paths::programs(name, &path).next(),
+        false => which_all(name, &path).next(),
+    };
+    found.ok_or_else(|| {
+        exit_error(
+            127,
+            format!("command not found: {}", hide_link(&name.to_string_lossy())),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -302,12 +373,16 @@ mod tests {
     fn run(argv0: &str, args: &[OsString], env: &[(&str, &str)]) -> Invocation {
         match route_with(argv0, args, env).unwrap() {
             Action::Run(invocation) => invocation,
-            Action::Print(_) => panic!("expected a program to run"),
+            other => panic!("expected a program to run, not {other:?}"),
         }
     }
 
     fn fails(args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
-        let error = route_with("px", &os(args), env).unwrap_err();
+        fails_with(&os(args), env)
+    }
+
+    fn fails_with(args: &[OsString], env: &[(&str, &str)]) -> (i32, String) {
+        let error = route_with("px", args, env).unwrap_err();
         let code = error.downcast_ref::<ExitError>().map_or(1, |e| e.code);
         (code, format!("{error:#}"))
     }
@@ -363,6 +438,7 @@ mod tests {
                     args: with_prepended(&hostile()),
                     env: [("A".to_string(), "1".to_string())].into(),
                     is_target: true,
+                    target: Some("tool".into()),
                     target_node: Some("n".into()),
                     allow_tailscale: Some(false),
                     allow_ssh: Some(true),
@@ -493,8 +569,189 @@ mod tests {
         ] {
             match route_with("px", &os(&[arg]), &[]).unwrap() {
                 Action::Print(text) => assert!(text.starts_with(start) && text.ends_with('\n')),
-                Action::Run(_) => panic!("{arg} must print"),
+                other => panic!("{arg} must print, not {other:?}"),
             }
+        }
+    }
+
+    const SUBCOMMANDS: [&str; 5] = ["sync", "init", "lock", "unlock", "doctor"];
+
+    #[test]
+    fn subcommands_are_arguments_of_a_target() {
+        for word in SUBCOMMANDS {
+            for args in [os(&[word]), os(&[word, "zsh", "tool", "-h", "--"])] {
+                let program_and_args = |invocation: Invocation| {
+                    assert!(invocation.is_target);
+                    (invocation.program, invocation.args)
+                };
+                let expected = ("/opt/tool-real".into(), with_prepended(&args));
+                let linked = run("tool", &args, &[]);
+                assert_eq!(program_and_args(linked), expected, "{args:?}");
+                let env = [("PX_TARGET", ""), ("SECOND", "tool")];
+                let named = run("px", &args, &env);
+                assert_eq!(program_and_args(named), expected, "{args:?}");
+            }
+            // An unknown target in the env var still fails.
+            let (code, message) = fails(&[word], &[("PX_TARGET", "nosuch")]);
+            assert_eq!(code, 1);
+            assert!(message.contains("`nosuch`"), "{message}");
+        }
+    }
+
+    #[test]
+    fn subcommands_are_commands_and_arguments_after_double_dash() {
+        for word in SUBCOMMANDS {
+            let invocation = run("px", &os(&["--", word, "zsh"]), &[]);
+            assert_eq!(
+                (invocation.program, invocation.args),
+                (word.into(), os(&["zsh"]))
+            );
+            let env = [("PX_TARGET", "tool")];
+            let invocation = run("px", &os(&["-n", "a", "--", "sh", word]), &env);
+            assert_eq!(
+                (invocation.program, invocation.args, invocation.node),
+                ("sh".into(), os(&[word]), Some("a".into()))
+            );
+            assert!(!invocation.is_target);
+        }
+    }
+
+    #[test]
+    fn subcommands_come_first_and_alone() {
+        for (args, expected) in [
+            (&["sync"][..], "Sync"),
+            (&["doctor"], "Doctor"),
+            (&["init", "fish"], "Init(Fish)"),
+            (&["init", "zsh"], "Init(Zsh)"),
+            (&["init", "bash"], "Init(Bash)"),
+            (&["lock"], "Lock([])"),
+            (
+                &["lock", "python3", "tool", "python3"],
+                r#"Lock(["python3", "tool"])"#,
+            ),
+            (&["unlock"], "Unlock([])"),
+            (
+                &["unlock", "python3.12", "tool"],
+                r#"Unlock(["python3.12", "tool"])"#,
+            ),
+        ] {
+            // An empty target variable is ignored.
+            let action = route_with("px", &os(args), &[("PX_TARGET", "")]).unwrap();
+            assert_eq!(format!("{action:?}"), expected, "{args:?}");
+        }
+        // Misspelled or preceded by options: treated as explicit mode, not a subcommand.
+        for (args, reason) in [
+            (&["-n", "x", "sync"][..], "missing `--` before `sync`"),
+            (&["--port=1", "doctor"], "missing `--` before `doctor`"),
+            (&["Sync"], "missing `--` before `Sync`"),
+            (&["help"], "missing `--` before `help`"),
+        ] {
+            let (code, message) = fails(args, &[]);
+            assert_eq!(code, 2, "{args:?}");
+            assert!(message.contains(reason), "{args:?}: {message}");
+            assert!(message.contains("usage: px [OPTIONS] -- <COMMAND>"));
+        }
+    }
+
+    #[test]
+    fn subcommand_errors_name_the_subcommand_and_its_usage() {
+        let sync = "usage: px sync   (see `px --help`)";
+        let doctor = "usage: px doctor   (see `px --help`)";
+        let init = "usage: px init <fish|zsh|bash>   (see `px --help`)";
+        let lock = "usage: px lock [TARGET...]   (see `px --help`)";
+        let unlock = "usage: px unlock [TARGET...]   (see `px --help`)";
+        for (args, reason, usage) in [
+            (&["sync", "x"][..], "`px sync` takes no arguments", sync),
+            (&["sync", "--"], "`px sync` takes no arguments", sync),
+            (&["sync", "--help"], "`px sync` takes no arguments", sync),
+            (&["sync", ""], "`px sync` takes no arguments", sync),
+            (&["doctor", "-h"], "`px doctor` takes no arguments", doctor),
+            (
+                &["doctor", "tool"],
+                "`px doctor` takes no arguments",
+                doctor,
+            ),
+            (&["init"], "`px init` needs the name of a shell", init),
+            (&["init", "sh"], "unknown shell `sh` for `px init`", init),
+            (&["init", "Zsh"], "unknown shell `Zsh` for `px init`", init),
+            (&["init", ""], "unknown shell `` for `px init`", init),
+            (
+                &["init", "zsh", "bash"],
+                "`px init` takes the name of one shell",
+                init,
+            ),
+            (&["init", "--"], "unknown option `--` for `px init`", init),
+            (
+                &["init", "--help"],
+                "unknown option `--help` for `px init`",
+                init,
+            ),
+            (
+                &["init", "zsh", "-x"],
+                "unknown option `-x` for `px init`",
+                init,
+            ),
+            (&["lock", "-h"], "unknown option `-h` for `px lock`", lock),
+            (&["lock", "--"], "unknown option `--` for `px lock`", lock),
+            (
+                &["lock", "--", "tool"],
+                "unknown option `--` for `px lock`",
+                lock,
+            ),
+            // Options are rejected before target names are checked.
+            (
+                &["lock", "nosuch", "--all"],
+                "unknown option `--all` for `px lock`",
+                lock,
+            ),
+            (
+                &["unlock", "tool", "-"],
+                "unknown option `-` for `px unlock`",
+                unlock,
+            ),
+        ] {
+            let (code, message) = fails(args, &[]);
+            assert_eq!(code, 2, "{args:?}");
+            assert_eq!(message, format!("{reason}\n{usage}"), "{args:?}");
+        }
+        for (args, name) in [
+            (&["lock", "nosuch"][..], "`nosuch`"),
+            (&["lock", "tool", "nosuch"], "`nosuch`"),
+            (&["unlock", "Tool"], "`Tool`"),
+            (&["unlock", ""], "``"),
+        ] {
+            let (code, message) = fails(args, &[]);
+            assert_eq!(code, 1, "{args:?}");
+            assert!(message.starts_with(&format!("no target {name} in the config")));
+            assert!(message.contains("python3, python3.12, tool"), "{message}");
+        }
+        let odd = || OsString::from_vec(b"\xff".to_vec());
+        for (command, code) in [
+            ("sync", 2),
+            ("doctor", 2),
+            ("init", 2),
+            ("lock", 1),
+            ("unlock", 1),
+        ] {
+            let (actual, message) = fails_with(&[command.into(), odd()], &[]);
+            assert_eq!(actual, code, "{command}: {message}");
+        }
+    }
+
+    #[test]
+    fn subcommands_never_echo_a_share_link() {
+        for args in [
+            &["sync", "anytls://secret@h"][..],
+            &["doctor", "anytls://secret@h"],
+            &["init", "anytls://secret@h"],
+            &["init", "-anytls://secret@h"],
+            &["init", "zsh", "anytls://secret@h"],
+            &["lock", "anytls://secret@h"],
+            &["lock", "--url=anytls://secret@h"],
+            &["unlock", "tool", "anytls://secret@h"],
+        ] {
+            let (_, message) = fails(args, &[]);
+            assert!(!message.contains("secret"), "{args:?}: {message}");
         }
     }
 

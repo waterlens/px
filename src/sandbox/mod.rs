@@ -25,6 +25,34 @@ use crate::{envs, ssh, util};
 
 type Env = BTreeMap<OsString, OsString>;
 
+/// Whether the kernel already confines this process (`NO_NEW_PRIVS` plus a
+/// seccomp filter, both set by every px sandbox). Unlike `PX_SANDBOX_ACTIVE`,
+/// this cannot be spoofed or cleared through the environment, though an outer
+/// non-px sandbox satisfies it too.
+#[cfg(target_os = "linux")]
+pub fn in_kernel_sandbox() -> bool {
+    // SAFETY: both calls only read attributes of the calling thread.
+    unsafe {
+        libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1
+            && libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0)
+                == libc::SECCOMP_MODE_FILTER as libc::c_int
+    }
+}
+
+/// Whether the process already has a Seatbelt profile (macOS allows only one).
+/// Unlike `PX_SANDBOX_ACTIVE`, this cannot be spoofed or cleared through the
+/// environment, though an outer non-px sandbox satisfies it too.
+#[cfg(target_os = "macos")]
+pub fn in_kernel_sandbox() -> bool {
+    unsafe extern "C" {
+        /// Not in any header, but exported for as long as there has been a sandbox.
+        fn sandbox_check(pid: libc::pid_t, operation: *const libc::c_char, filter: i32, ...)
+        -> i32;
+    }
+    // SAFETY: without an operation it only asks whether there is a profile.
+    unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) == 1 }
+}
+
 /// `args`: `<temp_dir> <program path> <argv0> <args...>`. Returns only on failure.
 pub fn enter(args: &[OsString]) -> Result<Infallible> {
     let [dir, program, argv0, args @ ..] = args else {

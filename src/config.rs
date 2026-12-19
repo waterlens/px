@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 
 use crate::node::hide_link;
 use crate::types::{CONFIG_ENV, Config, EnvMode, EnvPolicy, LoadedConfig, Result, Scheme};
@@ -77,26 +77,43 @@ fn file() -> Result<(PathBuf, bool)> {
     }
 }
 
-/// Best-effort `target_env_vars` fallback when full config loading fails,
-/// defaulting to `["PX_TARGET"]`.
-pub fn target_env_vars() -> Vec<String> {
-    let text = file()
-        .ok()
-        .and_then(|(path, _)| std::fs::read_to_string(path).ok());
-    target_env_vars_in(text.as_deref())
+/// A config file that was read but does not load. It carries the
+/// `target_env_vars` its text still names, so that the file is read once
+/// (`PX_CONFIG` may be a pipe).
+#[derive(Debug)]
+struct Invalid {
+    message: String,
+    target_env_vars: Vec<String>,
+}
+
+impl std::fmt::Display for Invalid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Invalid {}
+
+/// Best-effort `target_env_vars` of a config that `load` refused, defaulting
+/// to `["PX_TARGET"]` when the file could not be read.
+pub fn target_env_vars(error: &anyhow::Error) -> Vec<String> {
+    match error.downcast_ref::<Invalid>() {
+        Some(invalid) => invalid.target_env_vars.clone(),
+        None => Config::default().target_env_vars,
+    }
 }
 
 /// Extract `target_env_vars` even from a broken config: if the whole file does
 /// not parse as TOML, scan top-level lines before the first `[table]` header.
-fn target_env_vars_in(text: Option<&str>) -> Vec<String> {
-    let names = text.and_then(|text| match text.parse::<toml::Table>() {
+fn target_env_vars_in(text: &str) -> Vec<String> {
+    let names = match text.parse::<toml::Table>() {
         Ok(table) => env_vars(&table),
         Err(_) => text
             .lines()
             .take_while(|line| !line.trim_start().starts_with('['))
             .filter_map(|line| line.parse::<toml::Table>().ok())
             .find_map(|table| env_vars(&table)),
-    });
+    };
     names.unwrap_or_else(|| Config::default().target_env_vars)
 }
 
@@ -125,11 +142,16 @@ fn load_file(path: &Path, required: bool) -> Result<LoadedConfig> {
     let path = std::path::absolute(path)
         .with_context(|| format!("cannot resolve config path {}", path.display()))?;
     let (config, exists) = match std::fs::read_to_string(&path) {
-        Ok(text) => {
-            let config = parse(&text)
-                .map_err(|reason| anyhow!("invalid config {}: {reason}", path.display()))?;
-            (config, true)
-        }
+        Ok(text) => match parse(&text) {
+            Ok(config) => (config, true),
+            Err(reason) => {
+                return Err(Invalid {
+                    message: format!("invalid config {}: {reason}", path.display()),
+                    target_env_vars: target_env_vars_in(&text),
+                }
+                .into());
+            }
+        },
         Err(error) if error.kind() == io::ErrorKind::NotFound && !required => {
             util::verbose(format_args!(
                 "no config at {}, using defaults",
@@ -373,8 +395,7 @@ mod tests {
     #[test]
     fn target_env_vars_are_read_from_a_config_that_does_not_load() {
         let default = || Config::default().target_env_vars;
-        let names = |text: &str| target_env_vars_in(Some(text));
-        assert_eq!(target_env_vars_in(None), default());
+        let names = target_env_vars_in;
         // Missing or malformed key.
         for text in [
             "",
@@ -416,6 +437,26 @@ mod tests {
         }
         assert_eq!(names("target_env_vars = []"), Vec::<String>::new());
         assert_eq!(names(EXAMPLE), parse(EXAMPLE).unwrap().target_env_vars);
+    }
+
+    #[test]
+    fn a_config_that_does_not_load_is_read_once_for_its_target_variables() {
+        let dir = crate::tempdir::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        dir.write("config.toml", b"target_env_vars = [\"MINE\"]\nbogus = 1\n")
+            .unwrap();
+        let error = load_file(&path, true).unwrap_err();
+        let shown = format!("{error:#}");
+        let expected = format!(
+            "invalid config {}: line 2, column 1: unknown field",
+            path.display()
+        );
+        assert!(shown.starts_with(&expected), "{shown}");
+        // The names come from the text that was read, not from the file now.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(target_env_vars(&error), ["MINE"]);
+        let unread = load_file(&path, true).unwrap_err();
+        assert_eq!(target_env_vars(&unread), Config::default().target_env_vars);
     }
 
     #[test]

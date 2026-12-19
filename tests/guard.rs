@@ -245,7 +245,7 @@ fn toml(text: &str) -> String {
 }
 
 struct Running {
-    child: Child,
+    child: Reaped,
     stdout: JoinHandle<Vec<u8>>,
     stderr: JoinHandle<Vec<u8>>,
     writer: Option<JoinHandle<()>>,
@@ -274,9 +274,20 @@ fn start(command: &mut Command, input: &[u8]) -> Running {
     Running {
         stdout: reader(child.stdout.take().unwrap()),
         stderr: reader(child.stderr.take().unwrap()),
-        child,
+        child: Reaped(child),
         writer,
         what,
+    }
+}
+
+/// Kills the child if a test fails before `finish`, so no px goes on writing
+/// in a tree that `Setup` is removing.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -293,12 +304,10 @@ impl Running {
     fn finish(mut self) -> Output {
         let deadline = Instant::now() + DEADLINE;
         let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = self.child.0.try_wait().unwrap() {
                 break status;
             }
             if Instant::now() > deadline {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
                 panic!("{} did not finish within {DEADLINE:?}", self.what);
             }
             thread::sleep(Duration::from_millis(5));
@@ -1417,10 +1426,16 @@ fn a_store_hard_linked_binary_with_an_extension_is_locked_without_probing_itself
     let stderr = setup.px_ok(&["lock", "mytool"]);
     assert!(started.elapsed() < Duration::from_secs(5));
     assert!(!probed.exists(), "mytool.exe was probed with `which`");
-    assert!(
-        stderr.ends_with(&format!("px: locked `mytool`: {}\n", real.display())),
-        "{stderr}"
+    // The store's name still runs the program without px, and px says so.
+    let locked = format!(
+        "px: locked `mytool`: {}; 1 other hard link to the file still runs it without px\n",
+        real.display()
     );
+    assert!(stderr.ends_with(&locked), "{stderr}");
+    let (report, _) = doctor(&setup, &setup.path());
+    let row = "\n  file_lock   OK    locked (stub -> .px-orig.mytool.exe; 1 other hard link is \
+               not locked)\n";
+    assert!(report.contains(row), "{report}");
     assert_eq!(
         fs::read_to_string(&real).unwrap(),
         stub(&setup.px_link(), &real)
@@ -1441,7 +1456,8 @@ fn a_store_hard_linked_binary_with_an_extension_is_locked_without_probing_itself
     assert_eq!(fs::read_to_string(&vendor).unwrap(), body);
     assert_eq!(names(&setup.at("pkg/bin")), ["mytool.exe"]);
 
-    // Even when shared with a sibling command, `mytool.exe` is never probed as a manager.
+    // Shared with a sibling command, `mytool.exe` is still the program itself (its
+    // name extends the command's), so it is not asked as a manager either.
     fs::hard_link(&real, setup.at("pkg/bin/alias")).unwrap();
     let started = Instant::now();
     let why = "shared by several commands (`alias` is the same file) and no single program was found behind it";
@@ -1542,7 +1558,7 @@ fn a_which_in_the_current_directory_keeps_the_manager_from_running() {
     // An interpreter-based manager could otherwise execute `./which` as a script.
     fs::write(setup.at("which"), "").unwrap();
     let why = "shared by several commands (`other` is the same script); its version manager \
-               was not asked: the current directory has a `which`";
+               was not asked: the current directory has `which`";
     assert_not_locked(&setup, why);
     assert!(!setup.at("asked").exists());
 }
@@ -1960,11 +1976,13 @@ fn doctor_fails_a_target_another_program_has_taken_over_in_path() {
     let expected = healthy_report(
         &setup,
         &format!(
-            "WARN  {} is PATH[1], not PATH[0]; add `px init <shell>` to the shell's startup file",
+            "WARN  {} is PATH[1], not PATH[0]; add `eval \"$(px init <shell>)\"` to the \
+             shell's startup file (fish: `px init fish | source`)",
             shadow.display()
         ),
         &format!(
-            "FAIL  PATH[0] {} is not px; run `px sync` and `px init <shell>`",
+            "FAIL  PATH[0] {} is not px; run `px sync` and load `px init <shell>` from the \
+             shell's startup file",
             other.display()
         ),
         "OK    locked (stub -> .px-orig.mytool)",
@@ -2000,6 +2018,25 @@ fn doctor_fails_a_damaged_lock() {
     );
     assert!(report.contains(&line), "{report}");
     assert_eq!(code, 1);
+}
+
+#[test]
+fn doctor_points_at_the_program_of_a_deleted_stub() {
+    let setup = Setup::new("doctor-stub-gone");
+    let real = healthy(&setup);
+    let program = (ino(&orig_of(&real)), fs::read(orig_of(&real)).unwrap());
+    fs::remove_file(&real).unwrap();
+    let (report, code) = doctor(&setup, &doctor_path(&setup, &[]));
+    let line = format!(
+        "\n  file_lock   FAIL  the stub is gone, its program is at {}; `px unlock mytool` puts \
+         it back\n",
+        orig_of(&real).display()
+    );
+    assert!(report.contains(&line), "{report}");
+    assert_eq!(code, 1);
+    // The advice works.
+    setup.px_ok(&["unlock", "mytool"]);
+    assert_eq!((ino(&real), fs::read(&real).unwrap()), program);
 }
 
 #[test]

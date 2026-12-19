@@ -95,11 +95,11 @@ jobs:
             mkdir -p "$stage/assets"
             # Artifacts do not keep the mode.
             install -m 755 "bin/$target/px" "$stage/"
-            install -m 644 config.example.toml README.md "$stage/"
+            install -m 644 config.example.toml README.md LICENSE "$stage/"
             install -m 644 assets/mihomo.yaml.tmpl "$stage/assets/"
             # Owned by root, not by the runner's uid, when root unpacks it.
             tar -czf "release/px-$GITHUB_REF_NAME-$target.tar.gz" -C "$stage" --owner=0 --group=0 --numeric-owner \
-              px config.example.toml assets/mihomo.yaml.tmpl README.md
+              px config.example.toml assets/mihomo.yaml.tmpl README.md LICENSE
           done
           cd release
           sha256sum -- *.tar.gz > SHA256SUMS

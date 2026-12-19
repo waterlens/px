@@ -42,7 +42,8 @@ pub enum Undone {
     Unlocked,
     /// The stub was missing; moved `.px-orig.<name>` back to the target path.
     Restored,
-    /// The binary was still in place; removed the hard link left by an interrupted lock.
+    /// `.px-orig.<name>` was a second link to the program at the target path
+    /// (a lock that stopped halfway, or a reinstall of the same file); removed it.
     Unlinked,
     NotLocked,
     /// A newer binary or symlink replaced the stub; removed the stale `.px-orig.<name>`.
@@ -81,20 +82,20 @@ impl std::error::Error for Changed {}
 /// On-disk state of a target path and its `.px-orig.<name>` sibling.
 #[derive(Debug)]
 enum State {
+    /// Not a stub; with `Orig::Covered` inside px's mount sandbox.
     Program(Metadata, Orig),
     /// Lock stub with its original binary beside it: `(is_current, stub_id)`.
     Stub(bool, Id),
     /// Lock stub whose `.px-orig.<name>` binary is missing.
     Damaged,
-    /// Inside a px namespace sandbox where the original binary is bind-mounted over the stub.
-    Covered,
     /// Target path is missing while `.px-orig.<name>` holds a binary; the bool
     /// is true when a leftover `.px-stub.*` marks an interrupted fallback lock.
     Moved(bool),
     /// Target path is no longer a regular file (e.g. replaced by a symlink)
     /// while `.px-orig.<name>` still holds the old binary.
     Replaced,
-    /// Target path is missing and no `.px-orig.<name>` binary exists.
+    /// Target path is missing or not a regular file, and no `.px-orig.<name>`
+    /// binary exists.
     Nothing,
 }
 
@@ -121,10 +122,7 @@ fn state(names: &Names) -> Result<State> {
     }
     let orig = stub::orig(names, &meta)
         .with_context(|| format!("cannot look at {}", names.orig.display()))?;
-    Ok(match orig {
-        Orig::Covered => State::Covered,
-        orig => State::Program(meta, orig),
-    })
+    Ok(State::Program(meta, orig))
 }
 
 /// Whether a complete `.px-stub.*` file sits beside a missing `names.real`.
@@ -242,7 +240,7 @@ impl Session {
                 let text = format!("{} is not a regular file any more", real.display());
                 Err(Changed(text).into())
             }
-            State::Covered => bail!(covered(real, "lock")),
+            State::Program(_, Orig::Covered) => bail!(covered(real, "lock")),
             State::Damaged => bail!(damaged(&names)),
             State::Stub(true, _) => {
                 self.note(real, target)?;
@@ -302,7 +300,7 @@ impl Session {
                 self.settle(&names)?;
                 Undone::Restored
             }
-            State::Covered => bail!(covered(real, "unlock")),
+            State::Program(_, Orig::Covered) => bail!(covered(real, "unlock")),
             State::Damaged => bail!(damaged(&names)),
             State::Stub(_, stub) => match (self.swap)(&names.orig, real) {
                 Ok(true) => {
@@ -333,7 +331,7 @@ impl Session {
                 Err(error) => return Err(cannot_swap(error, &names.orig, real)),
             },
             // Nothing of px's is at `orig`; drop any stale record entry instead of failing.
-            State::Program(_, Orig::Absent | Orig::Covered | Orig::Strange) => Undone::NotLocked,
+            State::Program(_, Orig::Absent | Orig::Strange) => Undone::NotLocked,
             State::Program(_, Orig::Link) => {
                 remove_file(&names.orig)?;
                 Undone::Unlinked
@@ -416,7 +414,7 @@ impl Session {
     fn settled(&mut self, names: &Names, verb: &str) -> Result<State> {
         reclaim(names)?;
         match state(names)? {
-            State::Covered => bail!(covered(&names.real, verb)),
+            State::Program(_, Orig::Covered) => bail!(covered(&names.real, verb)),
             // Preserve `.px-stub.*` markers while `real` is missing so `Moved(true)` stays visible.
             state @ State::Moved(_) => Ok(state),
             _ => {
@@ -426,7 +424,7 @@ impl Session {
         }
     }
 
-    /// Clean up leftover files from an interrupted run when `names.real` exists:
+    /// Clean up leftover files from an interrupted run:
     /// remove drafts, duplicate backups, and finished stubs; move any binary
     /// swapped into `.px-stub.*` to `.px-orig.<name>` (returning `true`), or
     /// swap non-files back to `real`; remove a stub left at `.px-orig.<name>`
@@ -517,7 +515,7 @@ impl Session {
                 Ok(true)
             }
             Err(error) if no_hard_links(&error) => Ok(false),
-            // On Linux, `linkat` returns ENOENT if `real` was replaced after `seen` was checked.
+            // `real` was removed after `seen` was checked.
             Err(error) if error.kind() == ErrorKind::NotFound => Err(changed(&names.real)),
             Err(error) => Err(error).with_context(|| {
                 format!(
@@ -725,34 +723,30 @@ fn mode(path: &Path) -> Result<u32> {
 }
 
 fn rename(from: &Path, to: &Path) -> Result<()> {
-    fs::rename(from, to).map_err(|error| {
-        let advice = advice(&error);
-        anyhow::Error::new(error).context(format!(
-            "cannot rename {} to {}{advice}",
-            from.display(),
-            to.display()
-        ))
-    })
+    let what = || format!("cannot rename {} to {}", from.display(), to.display());
+    fs::rename(from, to).map_err(|error| failed(error, what()))
 }
 
 fn cannot_swap(error: io::Error, one: &Path, other: &Path) -> anyhow::Error {
-    let advice = advice(&error);
-    anyhow::Error::new(error).context(format!(
-        "cannot exchange {} and {}{advice}",
-        one.display(),
-        other.display()
-    ))
-}
-
-fn advice(error: &io::Error) -> &'static str {
-    match error.raw_os_error() {
-        Some(libc::EBUSY) => "; run px outside its sandbox for this",
-        _ => "",
-    }
+    failed(
+        error,
+        format!("cannot exchange {} and {}", one.display(), other.display()),
+    )
 }
 
 fn remove_file(path: &Path) -> Result<()> {
-    fs::remove_file(path).with_context(|| format!("cannot remove {}", path.display()))
+    let what = || format!("cannot remove {}", path.display());
+    fs::remove_file(path).map_err(|error| failed(error, what()))
+}
+
+/// `error` with `what` as context, followed by advice where there is some.
+fn failed(error: io::Error, what: String) -> anyhow::Error {
+    let advice = match error.raw_os_error() {
+        // A mount point, such as px's sandbox puts over a locked program.
+        Some(libc::EBUSY) => "; run px outside its sandbox for this",
+        _ => "",
+    };
+    anyhow::Error::new(error).context(format!("{what}{advice}"))
 }
 
 /// Best-effort cleanup of a temporary stub on error.
@@ -1425,8 +1419,8 @@ mod tests {
         }
     }
 
-    /// If a concurrent upgrade replaces `real` before `hard_link` runs, Linux
-    /// returns `ENOENT`, which `lock_file` reports as [`Changed`].
+    /// If an installer that unlinks before it writes has removed `real` when
+    /// `hard_link` runs, `ENOENT` follows, which `lock_file` reports as [`Changed`].
     #[test]
     fn a_program_replaced_before_its_link_is_a_change() {
         let tree = Tree::new();
@@ -1627,6 +1621,76 @@ mod tests {
             record.files_of("tool").collect::<Vec<_>>(),
             [real.as_path()]
         );
+    }
+
+    /// Link the store's file over `real` the way a package manager installs it.
+    fn reinstall(store: &Path, real: &Path) {
+        let staged = real.with_extension("staged");
+        fs::hard_link(store, &staged).unwrap();
+        fs::rename(&staged, real).unwrap();
+    }
+
+    #[test]
+    fn a_reinstall_of_the_same_store_file_is_locked_again() {
+        let tree = Tree::new();
+        let store = tree.program("store/mytool", "v1", 0o755);
+        fs::create_dir_all(tree.at("pkg/bin")).unwrap();
+        let real = tree.at("pkg/bin/mytool.exe");
+        fs::hard_link(&store, &real).unwrap();
+        let mut session = tree.session();
+        assert_eq!(tree.lock(&mut session, &real).unwrap(), Done::Locked);
+        // Store, `.px-orig` and `real` are one file now, and nothing stopped halfway.
+        reinstall(&store, &real);
+        assert_eq!(fs::metadata(&real).unwrap().nlink(), 3);
+        assert_eq!(tree.status(&real), Ok(Status::Unlocked));
+        assert_eq!(tree.lock(&mut session, &real).unwrap(), Done::Locked);
+        assert_eq!(fs::read(&real).unwrap(), tree.stub(&real));
+        assert_eq!(ino(&orig(&real)), ino(&store));
+        assert_eq!(tree.names("pkg/bin"), [".px-orig.mytool.exe", "mytool.exe"]);
+
+        reinstall(&store, &real);
+        assert_eq!(session.unlock_file(&real).unwrap(), Undone::Unlinked);
+        assert_eq!((ino(&real), read(&store)), (ino(&store), "v1".into()));
+        assert_eq!(tree.names("pkg/bin"), ["mytool.exe"]);
+        assert_eq!(fs::metadata(&store).unwrap().nlink(), 2);
+        assert_eq!(tree.record(), Record::default());
+    }
+
+    #[test]
+    fn a_lock_of_a_store_file_that_stopped_after_linking_is_finished() {
+        for unlock in [false, true] {
+            let tree = Tree::new();
+            let store = tree.program("store/mytool", "v1", 0o750);
+            fs::create_dir_all(tree.at("pkg/bin")).unwrap();
+            let real = tree.at("pkg/bin/mytool.exe");
+            fs::hard_link(&store, &real).unwrap();
+            stub_at(&tree, &temp(&real), &real);
+            fs::hard_link(&real, orig(&real)).unwrap();
+            assert_eq!(tree.status(&real), Ok(Status::Unlocked));
+            let mut session = tree.session();
+            if unlock {
+                assert_eq!(session.unlock_file(&real).unwrap(), Undone::Unlinked);
+                assert_eq!(tree.names("pkg/bin"), ["mytool.exe"]);
+                assert_eq!(ino(&real), ino(&store));
+            } else {
+                assert_eq!(tree.lock(&mut session, &real).unwrap(), Done::Locked);
+                assert_eq!(tree.names("pkg/bin"), [".px-orig.mytool.exe", "mytool.exe"]);
+                assert_eq!(fs::read(&real).unwrap(), tree.stub(&real));
+                assert_eq!(ino(&orig(&real)), ino(&store));
+            }
+            assert_eq!((read(&store), mode(&store)), ("v1".into(), 0o750));
+            assert_eq!(fs::metadata(&store).unwrap().nlink(), 2);
+        }
+    }
+
+    #[test]
+    fn a_busy_path_comes_with_advice() {
+        let error = |code| failed(io::Error::from_raw_os_error(code), "cannot remove x".into());
+        assert_eq!(
+            error(libc::EBUSY).to_string(),
+            "cannot remove x; run px outside its sandbox for this"
+        );
+        assert_eq!(error(libc::EACCES).to_string(), "cannot remove x");
     }
 
     #[test]

@@ -24,13 +24,8 @@ use crate::util;
 pub fn sync(config: &Config) -> Result<()> {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut say = |line: String| util::error_line(format_args!("{line}"));
-    sync_in(
-        &paths::shadow_dir()?,
-        &paths::px()?,
-        config,
-        &path,
-        &mut say,
-    )
+    let (px, in_path) = paths::px_with_origin()?;
+    sync_in(&paths::shadow_dir()?, &px, in_path, config, &path, &mut say)
 }
 
 /// `px init <shell>`: shell snippet that keeps `paths::shadow_dir()` first in
@@ -57,10 +52,12 @@ pub fn check_name(name: &str) -> std::result::Result<(), String> {
     })
 }
 
-/// Testable core of [`sync`]; `path` is `PATH` and diagnostics go to `say`.
+/// Testable core of [`sync`]: `in_path` tells whether `px` is a `px` entry of
+/// `PATH`, `path` is `PATH`, and diagnostics go to `say`.
 fn sync_in(
     dir: &Path,
     px: &Path,
+    in_path: bool,
     config: &Config,
     path: &OsStr,
     say: &mut dyn FnMut(String),
@@ -94,7 +91,10 @@ fn sync_in(
             Ok(meta) if meta.is_symlink() => {
                 let old = fs::read_link(&link)
                     .with_context(|| format!("cannot read {}", link.display()))?;
-                if old != px && !is_this_px(&dir.join(&old)) {
+                // Another spelling of this px stays only when `PATH` offers
+                // none: a path from `current_exe()` may vanish with an upgrade.
+                let keep = old == px || (!in_path && is_this_px(&dir.join(&old)));
+                if !keep {
                     replace(&link, px)?;
                     tell(format!(
                         "changed {} -> {} (was {})",
@@ -123,7 +123,8 @@ fn sync_in(
         }
     }
 
-    // Remove symlinks for deleted targets and leftover `.px-sync.*` temp links.
+    // Remove every other symlink: of deleted or `shadow = false` targets,
+    // foreign ones, and leftover `.px-sync.*` temps.
     let keep: BTreeSet<&OsStr> = wanted.iter().map(OsStr::new).collect();
     let mut stale = Vec::new();
     let reading = || format!("cannot read {}", dir.display());
@@ -145,7 +146,7 @@ fn sync_in(
     }
     if !wanted.is_empty() && !first_in(dir, path) {
         say(format!(
-            "{} is not first in PATH; set that up with `px init <shell>`",
+            "{} is not first in PATH; load `px init <shell>` from the shell's startup file",
             dir.display()
         ));
     }
@@ -156,7 +157,7 @@ fn sync_in(
 }
 
 /// True if `target` already resolves to the running `px` under the name `px`,
-/// avoiding needless churn when `PATH` differs (e.g. under cron).
+/// avoiding needless churn when `PATH` lacks px (e.g. under cron).
 fn is_this_px(target: &Path) -> bool {
     target.file_name() == Some(OsStr::new("px")) && paths::is_this_binary(target)
 }
@@ -393,14 +394,16 @@ mod tests {
         toml::from_str(text).unwrap()
     }
 
-    fn sync_lines(
-        dir: &Path,
-        px: &Path,
-        config: &Config,
-        path: &OsStr,
-    ) -> (Vec<String>, std::result::Result<(), String>) {
+    type Synced = (Vec<String>, std::result::Result<(), String>);
+
+    /// Sync to `px` found in `PATH`.
+    fn sync_lines(dir: &Path, px: &Path, config: &Config, path: &OsStr) -> Synced {
+        sync_from(dir, px, true, config, path)
+    }
+
+    fn sync_from(dir: &Path, px: &Path, in_path: bool, config: &Config, path: &OsStr) -> Synced {
         let mut lines = Vec::new();
-        let result = sync_in(dir, px, config, path, &mut |line| lines.push(line));
+        let result = sync_in(dir, px, in_path, config, path, &mut |line| lines.push(line));
         (lines, result.map_err(|error| format!("{error:#}")))
     }
 
@@ -515,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn sync_keeps_a_link_that_leads_to_this_px() {
+    fn a_link_to_this_px_stays_only_while_path_offers_no_px() {
         let temp = TempDir::new().unwrap();
         let at = |name: &str| temp.path().join(name);
         let dir = at("bin");
@@ -523,7 +526,7 @@ mod tests {
         for name in ["bin", "one", "two", "other"] {
             fs::create_dir(at(name)).unwrap();
         }
-        // Two symlinks to the running `px`; `two/px` is the preferred one.
+        // Two symlinks to the running `px`; `two/px` is the one in `PATH`.
         symlink(&exe, at("one/px")).unwrap();
         symlink(&exe, at("two/px")).unwrap();
         // An unrelated binary named `px`, and this `px` under a non-`px` name.
@@ -531,9 +534,9 @@ mod tests {
         symlink(&exe, at("other/tool")).unwrap();
         let links = [
             ("absolute", at("one/px")),
-            ("relative", PathBuf::from("../one/px")),
             ("another", at("other/px")),
             ("dangling", at("gone/px")),
+            ("relative", PathBuf::from("../one/px")),
             ("renamed", at("other/tool")),
         ];
         let mut text = String::new();
@@ -541,34 +544,53 @@ mod tests {
             symlink(target, dir.join(name)).unwrap();
             text += &format!("[targets.{name}]\nbin = \"x\"\n");
         }
-        let px = at("two/px");
-
-        let (lines, result) = sync_lines(&dir, &px, &config(&text), dir.as_os_str());
-        assert_eq!(result, Ok(()));
-        let changed = |name: &str, old: &Path| {
-            let link = dir.join(name);
+        let config = config(&text);
+        let changed = |name: &str, old: &Path, new: &Path| {
+            let link = dir.join(name).display().to_string();
             format!(
-                "changed {} -> {} (was {})",
-                link.display(),
-                px.display(),
+                "changed {link} -> {} (was {})",
+                new.display(),
                 old.display()
             )
         };
+        let first = dir.as_os_str();
+
+        // No px in `PATH`: px names itself by `current_exe()`, and links that
+        // already lead to this px under the name `px` stay.
+        let (lines, result) = sync_from(&dir, &exe, false, &config, first);
+        assert_eq!(result, Ok(()));
         assert_eq!(
             lines,
             [
-                changed("another", &at("other/px")),
-                changed("dangling", &at("gone/px")),
-                changed("renamed", &at("other/tool")),
+                changed("another", &at("other/px"), &exe),
+                changed("dangling", &at("gone/px"), &exe),
+                changed("renamed", &at("other/tool"), &exe),
             ]
         );
         let mut expected: BTreeMap<_, _> = ["another", "dangling", "renamed"]
-            .map(|name| (name.to_string(), Some(px.clone())))
+            .map(|name| (name.to_string(), Some(exe.clone())))
             .into();
         expected.insert("absolute".into(), Some(at("one/px")));
         expected.insert("relative".into(), Some("../one/px".into()));
         assert_eq!(entries(&dir), expected);
-        let (lines, _) = sync_lines(&dir, &px, &config(&text), dir.as_os_str());
+
+        // `PATH` offers `two/px`: every link moves to it.
+        let stable = at("two/px");
+        let (lines, result) = sync_from(&dir, &stable, true, &config, first);
+        assert_eq!(result, Ok(()));
+        let moved: Vec<_> = links
+            .iter()
+            .map(|(name, old)| match *name {
+                "absolute" | "relative" => changed(name, old, &stable),
+                _ => changed(name, &exe, &stable),
+            })
+            .collect();
+        assert_eq!(lines, moved);
+        let all = links.map(|(name, _)| (name.to_string(), Some(stable.clone())));
+        assert_eq!(entries(&dir), all.into());
+
+        // And stay there when a later run finds no px in `PATH`.
+        let (lines, _) = sync_from(&dir, &exe, false, &config, first);
         assert_eq!(lines, [format!("{} is up to date", dir.display())]);
     }
 
@@ -634,7 +656,8 @@ mod tests {
                 format!("created {} -> /opt/px", at("ok").display()),
                 format!("removed {}", at("stale").display()),
                 format!(
-                    "{} is not first in PATH; set that up with `px init <shell>`",
+                    "{} is not first in PATH; load `px init <shell>` from the shell's startup \
+                     file",
                     dir.display()
                 ),
             ]

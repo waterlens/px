@@ -86,12 +86,13 @@ impl Fixture {
         fixture.write("stage/config.example.toml", EXAMPLE, 0o644);
         fixture.write("stage/assets/mihomo.yaml.tmpl", TEMPLATE, 0o644);
         fixture.write("stage/README.md", "# px\n", 0o644);
+        fixture.write("stage/LICENSE", "MIT License\n", 0o644);
         fixture.write("github/o/r/releases/latest", "v9.8.7", 0o644);
         let status = Command::new("tar")
             .arg("-czf")
             .arg(fixture.release_file(&fixture.asset))
             .args(["px", "config.example.toml", "assets/mihomo.yaml.tmpl"])
-            .arg("README.md")
+            .args(["README.md", "LICENSE"])
             .current_dir(fixture.dir.join("stage"))
             .status()
             .unwrap();

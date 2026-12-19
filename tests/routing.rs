@@ -7,7 +7,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{OpenOptionsExt, symlink};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -54,10 +55,12 @@ impl Fixture {
         self.command(link)
     }
 
+    /// `HOME` is set: without it px would find the real one through `getpwuid`.
     fn command(&self, program: impl AsRef<OsStr>) -> Command {
         let mut command = Command::new(program);
         command
             .env_clear()
+            .env("HOME", &self.dir)
             .env("PATH", "/usr/bin:/bin")
             .env("PX_CONFIG", self.dir.join("config.toml"))
             .env("PX_SANDBOX_ACTIVE", "1")
@@ -550,6 +553,77 @@ fn a_config_that_does_not_load_still_names_the_target_variables() {
 }
 
 #[test]
+fn a_config_that_does_not_load_is_read_only_once() {
+    let fixture = Fixture::new("bad-config-pipe");
+    let fifo = fixture.dir.join("config.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Nobody writes a second time: a second read would wait forever.
+    let writer = std::thread::spawn({
+        let fifo = fifo.clone();
+        move || std::fs::write(fifo, "target_env_vars = [\"MYTARGET\"]\nbogus = 1\n")
+    });
+    let mut init = fixture.command(PX);
+    init.env("PX_CONFIG", &fifo)
+        .env("MYTARGET", "dump")
+        .args(["init", "bash"]);
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| output(&mut init)));
+    // Let the writer go even if px never opened the pipe.
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&fifo);
+    writer.join().unwrap().unwrap();
+    drop(reader);
+    let output = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    // `MYTARGET` names a target, so this is not `px init` but a config error.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("unknown field `bogus`"), "{stderr}");
+}
+
+/// A reader that left early is no error, a full disk is.
+#[test]
+fn output_px_cannot_write_fails_unless_nobody_reads_it() {
+    let fixture = Fixture::new("unwritten");
+    let run = |args: &[&str], stdout: Stdio| {
+        let mut command = fixture.command(PX);
+        command
+            .env("XDG_DATA_HOME", fixture.dir.join("data"))
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(stdout)
+            .stderr(Stdio::piped());
+        command.output().unwrap()
+    };
+    for args in [&["init", "bash"][..], &["--help"], &["doctor"]] {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let output = run(args, writer.into());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let code = if args == ["doctor"] { 1 } else { 0 };
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {stderr}");
+        assert_eq!(stderr, "", "{args:?}");
+        #[cfg(target_os = "linux")]
+        {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full");
+            let output = run(args, full.unwrap().into());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+            assert_eq!(
+                stderr,
+                "px: cannot write to stdout: No space left on device (os error 28)\n"
+            );
+        }
+    }
+}
+
+#[test]
 fn an_empty_target_variable_leaves_the_subcommand_to_px() {
     let fixture = Fixture::new("empty-target-var");
     let data = fixture.dir.join("data");
@@ -580,7 +654,7 @@ fn sync_links_the_targets_to_px() {
     let px = Path::new(PX).canonicalize().unwrap();
     let note = |bin: &Path| {
         format!(
-            "px: {} is not first in PATH; set that up with `px init <shell>`\n",
+            "px: {} is not first in PATH; load `px init <shell>` from the shell's startup file\n",
             bin.display()
         )
     };
@@ -622,11 +696,25 @@ fn sync_links_the_targets_to_px() {
     let up_to_date = |bin: &Path| format!("px: {} is up to date\n", bin.display());
     let targets = |bin: &Path| names.map(|name| std::fs::read_link(bin.join(name)).unwrap());
 
-    // Existing links pointing to this `px` binary stay as-is even if `PATH` offers another symlink.
+    // Links to the path px took from `current_exe()` move to the `px` that `PATH`
+    // offers, which survives an upgrade of px ...
     let bin = fixture.dir.join("data/px/bin");
-    let before = targets(&bin);
-    assert_eq!(sync("data", &tools_first), up_to_date(&bin) + &note(&bin));
-    assert_eq!(targets(&bin), before);
+    let moved: String = names
+        .iter()
+        .zip(targets(&bin))
+        .map(|(name, old)| {
+            let (link, new) = (bin.join(name), tools.join("px"));
+            let (link, new, old) = (link.display(), new.display(), old.display());
+            format!("px: changed {link} -> {new} (was {old})\n")
+        })
+        .collect();
+    assert_eq!(sync("data", &tools_first), moved + &note(&bin));
+    assert_eq!(targets(&bin), names.map(|_| tools.join("px")));
+    // ... and stay there when a run finds no px in `PATH`, as under cron.
+    assert_eq!(
+        sync("data", "/usr/bin:/bin"),
+        up_to_date(&bin) + &note(&bin)
+    );
 
     // Fresh links point to the `px` symlink found in `PATH`, and stay valid when `PATH` later omits it.
     let bin = fixture.dir.join("other/px/bin");

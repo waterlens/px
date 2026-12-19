@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, ensure};
 
-use crate::cli::is_px;
 use crate::types::Result;
 use crate::util::which_all;
 
@@ -70,29 +69,36 @@ fn same_file(one: &Path, other: &Path) -> bool {
 /// Path to `px` recorded in shadow symlinks and lock stubs. Prefers a `px`
 /// entry in `PATH` so package-manager symlinks survive upgrades.
 pub fn px() -> Result<PathBuf> {
+    px_with_origin().map(|(px, _)| px)
+}
+
+/// [`px`], and whether it is a `px` entry in `PATH` rather than a path taken
+/// from `current_exe()`, which an upgrade of px may remove.
+pub fn px_with_origin() -> Result<(PathBuf, bool)> {
     let exe = std::env::current_exe().context("cannot locate px itself")?;
     stable(&std::env::var_os("PATH").unwrap_or_default(), &exe)
 }
 
-fn stable(path: &OsStr, exe: &Path) -> Result<PathBuf> {
+fn stable(path: &OsStr, exe: &Path) -> Result<(PathBuf, bool)> {
     if let Some(found) = which_all(OsStr::new("px"), path).find(|found| same_file(exe, found)) {
-        return Ok(found);
+        return Ok((found, true));
     }
     // On macOS `current_exe()` can return the target symlink `px` was invoked
     // through; recording that name in a stub would re-enter the target instead
-    // of `__locked` and loop forever.
-    let exe = match is_px(exe.as_os_str()) {
+    // of `__locked` and loop forever. `stub::is_current` wants the name `px`.
+    let named_px = |exe: &Path| exe.file_name() == Some(OsStr::new("px"));
+    let exe = match named_px(exe) {
         true => exe.to_path_buf(),
         false => exe
             .canonicalize()
             .with_context(|| format!("cannot resolve {}", exe.display()))?,
     };
     ensure!(
-        is_px(exe.as_os_str()) && exe.is_absolute() && exe.is_file(),
+        named_px(&exe) && exe.is_absolute() && exe.is_file(),
         "{} cannot stand in links and lock stubs: the file has to be called `px`",
         exe.display()
     );
-    Ok(exe)
+    Ok((exe, false))
 }
 
 #[cfg(test)]
@@ -140,20 +146,27 @@ mod tests {
         symlink("../real/px", at("bin/px")).unwrap();
         symlink("../real/px", at("links/tool")).unwrap();
         executable(&at("real/renamed"));
+        executable(&at("real/px.old"));
 
         let path = std::env::join_paths([at("other"), "relative".into(), at("bin"), at("real")]);
         let path = path.unwrap();
         // Skip an unrelated `px` binary earlier in `PATH`.
-        assert_eq!(stable(&path, &at("real/px")).unwrap(), at("bin/px"));
-        assert_eq!(stable(&path, &at("links/tool")).unwrap(), at("bin/px"));
+        assert_eq!(stable(&path, &at("real/px")).unwrap(), (at("bin/px"), true));
+        assert_eq!(
+            stable(&path, &at("links/tool")).unwrap(),
+            (at("bin/px"), true)
+        );
 
         // When not in `PATH`, fall back to the real binary rather than a target symlink.
         let nowhere = OsString::from("/nonexistent");
-        assert_eq!(stable(&nowhere, &at("real/px")).unwrap(), at("real/px"));
+        assert_eq!(
+            stable(&nowhere, &at("real/px")).unwrap(),
+            (at("real/px"), false)
+        );
         let resolved = stable(&nowhere, &at("links/tool")).unwrap();
-        assert_eq!(resolved, at("real/px").canonicalize().unwrap());
+        assert_eq!(resolved, (at("real/px").canonicalize().unwrap(), false));
 
-        for unusable in ["real/renamed", "real/px (deleted)"] {
+        for unusable in ["real/renamed", "real/px.old", "real/px (deleted)"] {
             let error = stable(&nowhere, &at(unusable)).unwrap_err();
             assert!(format!("{error:#}").contains(unusable), "{error:#}");
         }

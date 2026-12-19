@@ -62,6 +62,8 @@ struct TargetFacts<'a> {
     /// First `PATH` match for `name`, or an error if `name` cannot be a filename.
     hit: std::result::Result<Option<Hit>, String>,
     inspection: Inspection,
+    /// `real_bin` shows `entry -> real` (see [`followed`]).
+    followed: bool,
 }
 
 /// First executable matching a target's name in `PATH`.
@@ -94,11 +96,15 @@ fn configured<'a>(
         .config
         .targets
         .iter()
-        .map(|(name, target)| TargetFacts {
-            name: name.as_str(),
-            target,
-            hit: first_hit(name, path, dir),
-            inspection: lock::inspect(&target.bin, path),
+        .map(|(name, target)| {
+            let inspection = lock::inspect(&target.bin, path);
+            TargetFacts {
+                name: name.as_str(),
+                target,
+                hit: first_hit(name, path, dir),
+                followed: inspection.found.as_ref().is_ok_and(followed),
+                inspection,
+            }
         })
         .collect();
     Configured {
@@ -108,6 +114,13 @@ fn configured<'a>(
         shadow_dir,
         targets,
     }
+}
+
+/// Whether the entry is a symlink or a shim was followed; a parent directory
+/// that is a symlink (`/tmp` on macOS) does not count.
+fn followed(found: &Found) -> bool {
+    let link = fs::symlink_metadata(&found.entry).is_ok_and(|meta| meta.is_symlink());
+    link || found.entry.canonicalize().ok().as_ref() != Some(&found.real)
 }
 
 fn mode_of(path: &Path) -> io::Result<u32> {
@@ -274,14 +287,15 @@ fn target_section(facts: TargetFacts<'_>) -> Section {
         target,
         hit,
         inspection,
+        followed,
     } = facts;
     let shadow = shadow_row(name, target.shadow, hit);
-    let file_lock = file_lock_row(name, target.lock, &inspection.found, shadow.level);
+    let file_lock = file_lock_row(name, target.lock, &inspection, shadow.level);
     Section {
         title: format!("target: {}", hide_link(name)),
         rows: vec![
             shadow,
-            real_bin_row(&inspection.found),
+            real_bin_row(&inspection.found, followed),
             file_lock,
             duplicates_row(&target.bin, &inspection.others),
         ],
@@ -318,7 +332,8 @@ fn config_row(loaded: &LoadedConfig, mode: &io::Result<u32>) -> Row {
     Row::new("config", level, detail)
 }
 
-const INIT: &str = "add `px init <shell>` to the shell's startup file";
+const INIT: &str = "add `eval \"$(px init <shell>)\"` to the shell's startup file \
+                    (fish: `px init fish | source`)";
 
 fn shadow_dir_row(
     config: &Config,
@@ -398,7 +413,8 @@ fn switches_row(config: &Config) -> Row {
     Row::new("ssh/ts", Level::Ok, detail)
 }
 
-const SYNC_AND_INIT: &str = "run `px sync` and `px init <shell>`";
+const SYNC_AND_INIT: &str =
+    "run `px sync` and load `px init <shell>` from the shell's startup file";
 
 fn shadow_row(name: &str, shadow: bool, hit: std::result::Result<Option<Hit>, String>) -> Row {
     let row = |level, detail: String| Row::new("shadow", level, detail);
@@ -442,32 +458,45 @@ fn shadow_row(name: &str, shadow: bool, hit: std::result::Result<Option<Hit>, St
     }
 }
 
-fn real_bin_row(found: &std::result::Result<Found, String>) -> Row {
+fn real_bin_row(found: &std::result::Result<Found, String>, followed: bool) -> Row {
     let detail = match found {
         Err(reason) => return Row::new("real_bin", Level::Fail, hide_link(reason)),
-        Ok(found) if found.real == found.entry => found.entry.display().to_string(),
-        Ok(found) => format!("{} -> {}", found.entry.display(), found.real.display()),
+        Ok(found) if followed => format!("{} -> {}", found.entry.display(), found.real.display()),
+        Ok(found) => found.entry.display().to_string(),
     };
     Row::new("real_bin", Level::Ok, detail)
 }
 
 /// Classify a target's file lock; a skipped lock escalates to `FAIL` when
 /// `shadow` is `Off` or `Fail`.
-fn file_lock_row(
-    name: &str,
-    lock: bool,
-    found: &std::result::Result<Found, String>,
-    shadow: Level,
-) -> Row {
+fn file_lock_row(name: &str, lock: bool, inspection: &Inspection, shadow: Level) -> Row {
     let row = |level, detail: String| Row::new("file_lock", level, detail);
     let off = || row(Level::Off, "`lock = false`".into());
-    let found = match found {
-        Ok(found) => found,
-        Err(_) if lock => return row(Level::Fail, "nothing to lock".into()),
-        Err(_) => return off(),
-    };
     let name = hide_link(name);
+    let found = match (&inspection.found, &inspection.stranded) {
+        (Ok(found), _) => found,
+        (Err(_), Some(orig)) => {
+            let orig = orig.display();
+            return row(
+                Level::Fail,
+                format!(
+                    "the stub is gone, its program is at {orig}; `px unlock {name}` puts it back"
+                ),
+            );
+        }
+        (Err(_), None) if lock => return row(Level::Fail, "nothing to lock".into()),
+        (Err(_), None) => return off(),
+    };
     let orig = format!(".px-orig.{}", file_name(&found.real));
+    // Hard links elsewhere run the program without the stub (`px lock` allows them).
+    let unlocked = match found.other_links {
+        0 => None,
+        1 => Some("1 other hard link is not locked".to_string()),
+        n => Some(format!("{n} other hard links are not locked")),
+    };
+    let aside = unlocked
+        .as_ref()
+        .map_or(String::new(), |note| format!(" ({note})"));
     match (&found.status, lock) {
         (Status::Damaged, _) => row(
             Level::Fail,
@@ -477,24 +506,27 @@ fn file_lock_row(
                 found.real.display()
             ),
         ),
-        (Status::Locked, true) => row(Level::Ok, format!("locked (stub -> {orig})")),
+        (Status::Locked, true) => {
+            let note = unlocked.map_or(String::new(), |note| format!("; {note}"));
+            row(Level::Ok, format!("locked (stub -> {orig}{note})"))
+        }
         (Status::Outdated, true) => row(
             Level::Warn,
             format!(
-                "locked, but the stub runs a px that is gone or another one; the next start \
-                 through px or `px lock {name}` renews it"
+                "locked{aside}, but the stub runs a px that is gone or another one; the next \
+                 start through px or `px lock {name}` renews it"
             ),
         ),
         (Status::Outdated, false) => row(
             Level::Fail,
             format!(
-                "`lock = false`, but locked by a stub that runs a px that is gone or another \
-                 one, and nothing renews it; run `px lock {name}` or `px unlock {name}`"
+                "`lock = false`, but locked{aside} by a stub that runs a px that is gone or \
+                 another one, and nothing renews it; run `px lock {name}` or `px unlock {name}`"
             ),
         ),
         (Status::Locked, false) => row(
             Level::Off,
-            format!("`lock = false`, but locked on disk; `px unlock {name}` undoes it"),
+            format!("`lock = false`, but locked on disk{aside}; `px unlock {name}` undoes it"),
         ),
         (Status::Unlocked | Status::Skipped(_), false) => off(),
         (Status::Unlocked, true) => row(Level::Fail, format!("not locked; run `px lock {name}`")),
@@ -589,6 +621,7 @@ mod tests {
             entry: entry.into(),
             real: real.into(),
             status,
+            other_links: 0,
         })
     }
 
@@ -596,6 +629,7 @@ mod tests {
         Inspection {
             found,
             others: Vec::new(),
+            stranded: None,
         }
     }
 
@@ -609,6 +643,7 @@ mod tests {
                 target,
                 hit: Ok(hit(0, &link, true, Is::ThisPx)),
                 inspection: inspection(found(bin, bin, Status::Locked)),
+                followed: false,
             }
         });
         Facts {
@@ -706,7 +741,8 @@ mod tests {
         let row = |level, detail: &str| Row::new("shadow_dir", level, detail);
         let shadowed = loaded("[targets.a]\nbin = \"a\"\nshadow = false\n[targets.b]\nbin = \"b\"");
         let dir = Ok(PathBuf::from(SHADOW));
-        let init = "add `px init <shell>` to the shell's startup file";
+        let init = "add `eval \"$(px init <shell>)\"` to the shell's startup file \
+                    (fish: `px init fish | source`)";
         assert_eq!(
             shadow_dir_row(&shadowed.config, &dir, Some(0)),
             row(Level::Ok, &format!("PATH[0] is {SHADOW}"))
@@ -791,7 +827,7 @@ mod tests {
     #[test]
     fn a_target_is_shadowed_only_by_this_px_in_the_shadow_directory() {
         let row = |level, detail: &str| Row::new("shadow", level, detail);
-        let advice = "run `px sync` and `px init <shell>`";
+        let advice = "run `px sync` and load `px init <shell>` from the shell's startup file";
         let link = format!("{SHADOW}/tool");
         assert_eq!(
             shadow_row("tool", false, Ok(None)),
@@ -873,22 +909,43 @@ mod tests {
     #[test]
     fn real_bin_shows_the_entry_and_the_file_it_leads_to() {
         let row = |level, detail: &str| Row::new("real_bin", level, detail);
+        let found = found("/usr/local/bin/tool", "/opt/tool/1.2/tool", Status::Locked);
         assert_eq!(
-            real_bin_row(&found("/opt/tool", "/opt/tool", Status::Unlocked)),
-            row(Level::Ok, "/opt/tool")
-        );
-        assert_eq!(
-            real_bin_row(&found(
-                "/usr/local/bin/tool",
-                "/opt/tool/1.2/tool",
-                Status::Locked
-            )),
+            real_bin_row(&found, true),
             row(Level::Ok, "/usr/local/bin/tool -> /opt/tool/1.2/tool")
         );
         assert_eq!(
-            real_bin_row(&Err("no `tool` in PATH".into())),
+            real_bin_row(&found, false),
+            row(Level::Ok, "/usr/local/bin/tool")
+        );
+        assert_eq!(
+            real_bin_row(&Err("no `tool` in PATH".into()), true),
             row(Level::Fail, "no `tool` in PATH")
         );
+    }
+
+    #[test]
+    fn real_bin_follows_a_link_or_a_shim_but_not_a_linked_directory() {
+        let dir = TempDir::new().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir_all(at("real/bin")).unwrap();
+        fs::write(at("real/bin/tool"), "").unwrap();
+        symlink("real", at("linked")).unwrap();
+        symlink("tool", at("real/bin/alias")).unwrap();
+        let real = at("real/bin/tool").canonicalize().unwrap();
+        let leads = |entry: &str, real: &Path| {
+            followed(&Found {
+                entry: at(entry),
+                real: real.into(),
+                status: Status::Unlocked,
+                other_links: 0,
+            })
+        };
+        assert!(!leads("real/bin/tool", &real));
+        assert!(!leads("linked/bin/tool", &real));
+        assert!(leads("linked/bin/alias", &real));
+        // A shim: the entry is a file of its own.
+        assert!(leads("real/bin/tool", Path::new("/opt/tool/1.2/tool")));
     }
 
     #[test]
@@ -908,8 +965,8 @@ mod tests {
         let unlocked = "not locked; run `px lock tool`";
         let outdated = "locked, but the stub runs a px that is gone or another one; \
                         the next start through px or `px lock tool` renews it";
-        let stranded = "`lock = false`, but locked by a stub that runs a px that is gone or \
-                        another one, and nothing renews it; run `px lock tool` or `px unlock tool`";
+        let unrenewed = "`lock = false`, but locked by a stub that runs a px that is gone or \
+                         another one, and nothing renews it; run `px lock tool` or `px unlock tool`";
         let cases = [
             (false, at(Status::Unlocked), ok, off, "`lock = false`"),
             (false, skipped(), ok, off, "`lock = false`"),
@@ -919,7 +976,7 @@ mod tests {
             (true, at(Status::Locked), ok, ok, locked),
             (true, at(Status::Outdated), ok, warn, outdated),
             (true, at(Status::Outdated), fail, warn, outdated),
-            (false, at(Status::Outdated), ok, fail, stranded),
+            (false, at(Status::Outdated), ok, fail, unrenewed),
             (true, at(Status::Damaged), ok, fail, damaged.as_str()),
             (true, skipped(), ok, warn, "skipped: owned by root"),
             (true, skipped(), warn, warn, "skipped: owned by root"),
@@ -930,9 +987,78 @@ mod tests {
         ];
         for (lock, found, shadow, level, detail) in cases {
             assert_eq!(
-                file_lock_row("tool", lock, &found, shadow),
+                file_lock_row("tool", lock, &inspection(found.clone()), shadow),
                 Row::new("file_lock", level, detail),
                 "lock = {lock}, {found:?}, shadow {shadow:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_lock_counts_the_hard_links_a_lock_leaves_unlocked() {
+        let linked = |status, other_links| {
+            inspection(Ok(Found {
+                other_links,
+                ..found("/opt/bin/tool", "/opt/pkg/tool.exe", status).unwrap()
+            }))
+        };
+        let row =
+            |lock, status, links| file_lock_row("tool", lock, &linked(status, links), Level::Ok);
+        let (one, two) = (
+            "1 other hard link is not locked",
+            "2 other hard links are not locked",
+        );
+        assert_eq!(
+            row(true, Status::Locked, 1),
+            Row::new(
+                "file_lock",
+                Level::Ok,
+                format!("locked (stub -> .px-orig.tool.exe; {one})")
+            )
+        );
+        assert_eq!(
+            row(true, Status::Locked, 2).detail,
+            format!("locked (stub -> .px-orig.tool.exe; {two})")
+        );
+        let outdated = row(true, Status::Outdated, 2);
+        assert_eq!(outdated.level, Level::Warn);
+        assert!(
+            outdated
+                .detail
+                .starts_with(&format!("locked ({two}), but the stub runs ")),
+            "{outdated:?}"
+        );
+        let off = row(false, Status::Locked, 1);
+        assert_eq!(off.level, Level::Off);
+        assert_eq!(
+            off.detail,
+            format!("`lock = false`, but locked on disk ({one}); `px unlock tool` undoes it")
+        );
+        assert!(
+            row(false, Status::Outdated, 1)
+                .detail
+                .contains(&format!("locked ({one}) by"))
+        );
+    }
+
+    #[test]
+    fn file_lock_says_where_the_program_of_a_deleted_stub_is() {
+        let orig = PathBuf::from("/opt/bin/.px-orig.tool");
+        for lock in [true, false] {
+            let gone = Inspection {
+                found: Err("cannot execute /opt/bin/tool: No such file or directory".into()),
+                others: Vec::new(),
+                stranded: Some(orig.clone()),
+            };
+            assert_eq!(
+                file_lock_row("tool", lock, &gone, Level::Ok),
+                Row::new(
+                    "file_lock",
+                    Level::Fail,
+                    "the stub is gone, its program is at /opt/bin/.px-orig.tool; \
+                     `px unlock tool` puts it back"
+                ),
+                "lock = {lock}"
             );
         }
     }
@@ -1066,10 +1192,11 @@ mod tests {
             [
                 format!(
                     "  shadow_dir  WARN  {SHADOW} is PATH[1], not PATH[0]; \
-                     add `px init <shell>` to the shell's startup file"
+                     add `eval \"$(px init <shell>)\"` to the shell's startup file \
+                     (fish: `px init fish | source`)"
                 ),
                 "  shadow      FAIL  PATH[0] /home/user/.nvm/bin/mytool is not px; \
-                 run `px sync` and `px init <shell>`"
+                 run `px sync` and load `px init <shell>` from the shell's startup file"
                     .to_string(),
             ]
         );
@@ -1128,12 +1255,12 @@ mod tests {
         }
         let shadow = shadow_row("t", true, Err("`anytls://secret@host` has a `/`".into()));
         assert_eq!(shadow, Row::new("shadow", Level::Fail, "<share link>"));
-        let real_bin = real_bin_row(&Err("cannot find anytls://secret@host".into()));
+        let real_bin = real_bin_row(&Err("cannot find anytls://secret@host".into()), true);
         assert_eq!(real_bin, Row::new("real_bin", Level::Fail, "<share link>"));
     }
 
     #[test]
-    fn targets_are_gathered_from_the_given_path_in_the_order_of_the_config() {
+    fn targets_are_gathered_from_the_given_path_in_the_order_of_their_names() {
         let dir = TempDir::new().unwrap();
         let at = |name: &str| dir.path().join(name);
         for name in ["shadow", "bin"] {

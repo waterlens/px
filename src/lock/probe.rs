@@ -35,6 +35,9 @@ pub fn ask(manager: &Path, name: &OsStr, path: &OsStr, limit: Duration) -> Answe
     let Ok(mut command) = confined(manager) else {
         return Answer::Failed;
     };
+    let Ok(waitable) = Waitable::new() else {
+        return Answer::Failed;
+    };
     let held = Held::new();
     let before = held.before;
     command
@@ -61,12 +64,20 @@ pub fn ask(manager: &Path, name: &OsStr, path: &OsStr, limit: Duration) -> Answe
         return Answer::Failed;
     };
     let ended = collect(&mut child, limit, &held);
-    if !matches!(ended, Ended::Exited(_)) {
-        // SAFETY: the child leads its own process group (`pid == pgid`) and has
-        // not been reaped yet, so its PID cannot have been recycled.
-        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    // Also after an answer: what the manager left running goes with it. The
+    // manager may have left its group, and `wait` would then outlast `limit`.
+    if !matches!(ended, Ended::Gone) {
+        // SAFETY: the child is not reaped yet (`exited` only looks, `waitable`
+        // keeps the kernel from reaping it, and no other thread waits), so its
+        // PID, also the ID of the group it was put in, cannot have been recycled.
+        unsafe {
+            let pid = child.id() as libc::pid_t;
+            libc::kill(-pid, libc::SIGKILL);
+            libc::kill(pid, libc::SIGKILL);
+        }
     }
     let status = child.wait();
+    drop(waitable);
     // Unblocking delivers any pending termination signal to this thread now.
     drop(held);
     match (ended, status) {
@@ -138,13 +149,65 @@ impl Drop for Held {
     }
 }
 
+/// `SIGCHLD` neither ignored nor with `SA_NOCLDWAIT` while a probe runs, as
+/// inherited from a parent that reaps automatically: the kernel would then
+/// reap the probe at once, and px would signal a PID that may be free. The
+/// inherited action is put back on drop.
+struct Waitable {
+    before: Option<libc::sigaction>,
+}
+
+impl Waitable {
+    fn new() -> io::Result<Self> {
+        // SAFETY: a zeroed `sigaction` is valid; a null new action only queries.
+        let before = unsafe {
+            let mut before: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut before) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            before
+        };
+        let ignored = before.sa_sigaction == libc::SIG_IGN;
+        if !ignored && before.sa_flags & libc::SA_NOCLDWAIT == 0 {
+            return Ok(Self { before: None });
+        }
+        let mut action = before;
+        action.sa_flags &= !libc::SA_NOCLDWAIT;
+        if ignored {
+            action.sa_sigaction = libc::SIG_DFL;
+        }
+        // SAFETY: `action` is a valid `sigaction` copied from the current one.
+        if unsafe { libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            before: Some(before),
+        })
+    }
+}
+
+impl Drop for Waitable {
+    fn drop(&mut self) {
+        if let Some(before) = &self.before {
+            // SAFETY: `before` is the action `sigaction` returned in `Waitable::new`.
+            unsafe { libc::sigaction(libc::SIGCHLD, before, std::ptr::null_mut()) };
+        }
+    }
+}
+
 /// Prepare `Command` for `manager` with `PR_SET_NO_NEW_PRIVS`, a Landlock
-/// domain, and a seccomp filter blocking socket creation. Fails closed in
-/// `pre_exec` if any restriction cannot be installed.
+/// domain, and a seccomp filter refusing sockets and access to other
+/// processes. Fails if any of them cannot be installed.
 #[cfg(target_os = "linux")]
 fn confined(manager: &Path) -> io::Result<Command> {
+    let Some(native) = NATIVE else {
+        return Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "no seccomp filter for this architecture",
+        ));
+    };
     // Prepare before `fork`: `pre_exec` must not allocate.
-    let (filter, end, domain) = (refusals(), descriptors_end(), domain()?);
+    let (filter, end, domain) = (refusals(native), descriptors_end(), domain()?);
     let mut command = Command::new(manager);
     // SAFETY: the `pre_exec` closure runs only async-signal-safe syscalls on pre-allocated data.
     unsafe {
@@ -159,7 +222,7 @@ fn confined(manager: &Path) -> io::Result<Command> {
                 libc::syscall(libc::SYS_landlock_restrict_self, domain.as_raw_fd(), no)
             };
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                || domain.as_ref().is_some_and(|domain| restrict(domain) != 0)
+                || restrict(&domain) != 0
                 || libc::syscall(
                     libc::SYS_seccomp,
                     libc::SECCOMP_SET_MODE_FILTER,
@@ -178,10 +241,10 @@ fn confined(manager: &Path) -> io::Result<Command> {
 /// Build a Landlock ruleset for the probe. Entering its own Landlock domain
 /// blocks cross-process access to outside processes (`ptrace`, `/proc/<pid>/mem`,
 /// `process_vm_*`, `pidfd_getfd`), while allowing `EXECUTE` beneath `/` leaves
-/// normal `which` reads and execs unrestricted. Returns `Ok(None)` if the
-/// kernel does not support Landlock.
+/// normal `which` reads and execs unrestricted. Fails without Landlock: the
+/// seccomp filter alone leaves `/proc/<pid>/mem` open.
 #[cfg(target_os = "linux")]
-fn domain() -> io::Result<Option<OwnedFd>> {
+fn domain() -> io::Result<OwnedFd> {
     const EXECUTE: u64 = 1;
     const PATH_BENEATH: libc::c_ulong = 1;
     #[repr(C, packed)]
@@ -203,11 +266,7 @@ fn domain() -> io::Result<Option<OwnedFd>> {
         )
     };
     if ruleset < 0 {
-        let error = io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(libc::ENOSYS | libc::EOPNOTSUPP) => Ok(None),
-            _ => Err(error),
-        };
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: `SYS_landlock_create_ruleset` returned a fresh file descriptor.
     let ruleset = unsafe { OwnedFd::from_raw_fd(ruleset as libc::c_int) };
@@ -231,7 +290,7 @@ fn domain() -> io::Result<Option<OwnedFd>> {
             no,
         )
     } {
-        0 => Ok(Some(ruleset)),
+        0 => Ok(ruleset),
         _ => Err(io::Error::last_os_error()),
     }
 }
@@ -248,18 +307,24 @@ const REFUSED: [libc::c_long; 6] = [
     libc::SYS_pidfd_getfd,
 ];
 
-/// Native `AUDIT_ARCH_*` constant and the x32 syscall bit.
+/// Native `AUDIT_ARCH_*` constant; the probe is not run on other architectures.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const NATIVE: u32 = 0xc000_003e;
+const NATIVE: Option<u32> = Some(0xc000_003e);
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const NATIVE: u32 = 0xc000_00b7;
+const NATIVE: Option<u32> = Some(0xc000_00b7);
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+const NATIVE: Option<u32> = None;
+/// The x32 syscall bit.
 #[cfg(target_os = "linux")]
 const X32: u32 = 0x4000_0000;
 
 /// Classic BPF seccomp filter returning `EPERM` for [`REFUSED`] syscalls and
-/// for any non-native ABI (such as i386 `socketcall` or x32 on x86_64).
+/// for any ABI other than `native` (such as i386 `socketcall` or x32 on x86_64).
 #[cfg(target_os = "linux")]
-fn refusals() -> [libc::sock_filter; REFUSED.len() + 7] {
+fn refusals(native: u32) -> [libc::sock_filter; REFUSED.len() + 7] {
     // Byte offsets in `struct seccomp_data`.
     const NR: u32 = 0;
     const ARCH: u32 = 4;
@@ -279,7 +344,7 @@ fn refusals() -> [libc::sock_filter; REFUSED.len() + 7] {
     let mut filter = [insn(ret, 0, refuse); REFUSED.len() + 7];
     filter[..5].copy_from_slice(&[
         insn(load, 0, ARCH),
-        insn(equal, 1, NATIVE),
+        insn(equal, 1, native),
         insn(ret, 0, refuse),
         insn(load, 0, NR),
         insn(set, REFUSED.len() + 1, X32),
@@ -361,6 +426,8 @@ enum Ended {
     Exited(Vec<u8>),
     Late,
     Interrupted,
+    /// Reaped by someone else: its PID may be free.
+    Gone,
 }
 
 /// Read the child's stdout until exit, `limit` expiry, or a pending signal in `held`.
@@ -381,14 +448,15 @@ fn collect(child: &mut Child, limit: Duration, held: &Held) -> Ended {
         {
             stdout = None;
         }
-        match child.try_wait() {
-            Ok(Some(_)) => {
+        match exited(child) {
+            Ok(true) => {
                 if let Some(pipe) = &mut stdout {
                     drain(pipe, &mut answer);
                 }
                 return Ended::Exited(answer);
             }
-            Ok(None) => {}
+            Ok(false) => {}
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return Ended::Gone,
             Err(_) => return Ended::Late,
         }
         if held.arrived() {
@@ -411,6 +479,20 @@ fn collect(child: &mut Child, limit: Duration, held: &Held) -> Ended {
             }
             None => std::thread::sleep(left.min(Duration::from_millis(5))),
         }
+    }
+}
+
+/// Whether `child` has exited, without reaping it: until `wait` its PID
+/// stays its process group's ID, so the group can still be killed safely.
+fn exited(child: &Child) -> io::Result<bool> {
+    // SAFETY: a zeroed `siginfo_t` is valid, and `waitid` only writes to it.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    // SAFETY: `info` is a valid `siginfo_t`; with `WNOHANG` and nothing to
+    // report, `si_signo` stays 0.
+    match unsafe { libc::waitid(libc::P_PID, child.id() as libc::id_t, &mut info, flags) } {
+        0 => Ok(info.si_signo != 0),
+        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -439,6 +521,7 @@ mod tests {
     use std::io;
     use std::net::{TcpListener, TcpStream};
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
 
     use super::*;
     use crate::lock::testing::write_program;
@@ -469,21 +552,69 @@ mod tests {
         assert_eq!(ask("missing", Duration::from_secs(5)), Answer::Failed);
     }
 
+    /// Write a manager that starts a child holding the FIFO `alive` open, then
+    /// runs `rest`. Returns the manager and the FIFO's read end.
+    fn parent(dir: &Path, rest: &str) -> (PathBuf, fs::File) {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let alive = dir.join("alive");
+        let fifo = std::ffi::CString::new(alive.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is a live, NUL-terminated C string.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        // Reading first lets the manager open it for writing without blocking.
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&alive)
+            .unwrap();
+        let script = format!(
+            "#!/bin/sh\nexec 3> '{}'\n/bin/sleep 30 &\nexec 3>&-\n: > '{}'\n{rest}",
+            alive.display(),
+            dir.join("started").display()
+        );
+        write_program(&dir.join("manager"), &script);
+        (dir.join("manager"), reader)
+    }
+
+    /// Wait until no process holds `alive` open for writing any more (dead,
+    /// even if nobody has reaped it).
+    #[track_caller]
+    fn gone(dir: &Path, mut alive: fs::File) {
+        assert!(dir.join("started").exists(), "the manager did not start");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match alive.read(&mut [0u8; 1]) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) => panic!("cannot read {}: {error}", dir.display()),
+            }
+            assert!(Instant::now() < deadline, "the manager's child lived on");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     #[test]
     fn a_manager_stopped_at_the_limit_takes_what_it_started_along() {
         let dir = TempDir::new().unwrap();
-        let marker = dir.path().join("marker");
-        let script = format!(
-            "#!/bin/sh\n(/bin/sleep 1; : > '{}') &\nexec /bin/sleep 30\n",
-            marker.display()
-        );
-        write_program(&dir.path().join("manager"), &script);
+        let (manager, alive) = parent(dir.path(), "exec /bin/sleep 30\n");
         let path = OsStr::new("/usr/bin:/bin");
-        let limit = Duration::from_millis(300);
-        let answer = ask(&dir.path().join("manager"), OsStr::new("tool"), path, limit);
+        // Long enough for `sandbox-exec` and `sh` to start the child first.
+        let limit = Duration::from_secs(3);
+        let answer = ask(&manager, OsStr::new("tool"), path, limit);
         assert_eq!(answer, Answer::Stopped);
-        std::thread::sleep(Duration::from_millis(1500));
-        assert!(!marker.exists(), "the manager's own child lived on");
+        gone(dir.path(), alive);
+    }
+
+    #[test]
+    fn what_a_manager_started_goes_once_it_has_answered() {
+        let dir = TempDir::new().unwrap();
+        let (manager, alive) = parent(dir.path(), "echo /answer\n");
+        let path = OsStr::new("/usr/bin:/bin");
+        let answer = ask(&manager, OsStr::new("tool"), path, Duration::from_secs(30));
+        assert_eq!(answer, Answer::Said(b"/answer\n".to_vec()));
+        gone(dir.path(), alive);
     }
 
     /// Terminal `SIGINT` reaches px rather than the probe's process group; px
@@ -498,7 +629,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let at = |name: &str| dir.path().join(name);
         let script = format!(
-            "#!/bin/sh\necho $$ > '{}'\n(/bin/sleep 1; : > '{}') &\nexec /bin/sleep 30\n",
+            "#!/bin/sh\n(/bin/sleep 1; : > '{1}') &\necho $$ > '{0}.new'\n\
+             mv '{0}.new' '{0}'\nexec /bin/sleep 30\n",
             at("pid").display(),
             at("marker").display()
         );
@@ -515,8 +647,13 @@ mod tests {
         // Signal only this thread; other test threads do not have `SIGINT` blocked.
         // SAFETY: `pthread_self` cannot fail.
         let this = unsafe { libc::pthread_self() } as usize;
+        let pid = at("pid");
         let sender = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(300));
+            // Signal once the manager runs (`sandbox-exec` alone takes 0.3 s on macOS).
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !pid.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
             // SAFETY: `this` remains alive inside `ask` until `sender.join()` below.
             unsafe { libc::pthread_kill(this as libc::pthread_t, libc::SIGINT) };
         });
@@ -606,11 +743,203 @@ mod tests {
         fs::write(report, format!("{outcome}\n")).unwrap();
     }
 
+    #[test]
+    fn a_manager_that_leaves_its_group_is_stopped_at_the_limit() {
+        let dir = TempDir::new().unwrap();
+        let report = dir.path().join("report");
+        let script = format!(
+            "#!/bin/sh\nexport PX_PROBE_REPORT='{}'\nexec '{}' --exact \
+             lock::probe::tests::leave_the_group --ignored >/dev/null 2>&1\n",
+            report.display(),
+            std::env::current_exe().unwrap().display(),
+        );
+        write_program(&dir.path().join("manager"), &script);
+        let path = OsStr::new("/usr/bin:/bin");
+        // Long enough for `sandbox-exec` and the helper to start and move.
+        let limit = Duration::from_secs(3);
+        let started = Instant::now();
+        let answer = ask(&dir.path().join("manager"), OsStr::new("tool"), path, limit);
+        let took = started.elapsed();
+        assert_eq!(answer, Answer::Stopped);
+        assert_eq!(fs::read_to_string(&report).unwrap(), "moved\n");
+        assert!(took < limit + Duration::from_secs(5), "{took:?}");
+    }
+
+    /// Child helper for `a_manager_that_leaves_its_group_is_stopped_at_the_limit`:
+    /// moves into its parent's process group, then sleeps.
+    #[test]
+    #[ignore = "run by a_manager_that_leaves_its_group_is_stopped_at_the_limit"]
+    fn leave_the_group() {
+        let Ok(report) = std::env::var("PX_PROBE_REPORT") else {
+            return;
+        };
+        // SAFETY: `getppid`, `getpgid` and `setpgid` only take and return IDs.
+        let moved = unsafe { libc::setpgid(0, libc::getpgid(libc::getppid())) } == 0;
+        let outcome = if moved { "moved" } else { "stayed" };
+        fs::write(report, format!("{outcome}\n")).unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    }
+
+    /// A parent that reaps automatically leaves `SIGCHLD` ignored or with
+    /// `SA_NOCLDWAIT`; a child process imitates it for `ask`.
+    #[test]
+    fn a_manager_answers_whatever_px_inherited_for_sigchld() {
+        let dir = TempDir::new().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        write_program(&at("manager"), "#!/bin/sh\necho /answer\n");
+        for how in ["ignore", "nocldwait"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "lock::probe::tests::ask_with_sigchld",
+                    "--ignored",
+                ])
+                .env("PX_PROBE_MANAGER", at("manager"))
+                .env("PX_PROBE_REPORT", at("report"))
+                .env("PX_PROBE_SIGCHLD", how)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{how}");
+            let said = format!("{:?}\n{how}\n", Answer::Said(b"/answer\n".to_vec()));
+            assert_eq!(fs::read_to_string(at("report")).unwrap(), said);
+        }
+    }
+
+    /// Child helper for `a_manager_answers_whatever_px_inherited_for_sigchld`:
+    /// sets `SIGCHLD` as `PX_PROBE_SIGCHLD` says, asks, and reports the answer
+    /// and the `SIGCHLD` action left behind.
+    #[test]
+    #[ignore = "run by a_manager_answers_whatever_px_inherited_for_sigchld"]
+    fn ask_with_sigchld() {
+        let Ok(report) = std::env::var("PX_PROBE_REPORT") else {
+            return;
+        };
+        let how = std::env::var("PX_PROBE_SIGCHLD").unwrap();
+        // SAFETY: a zeroed `sigaction` is valid; this process runs only this test.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = match how.as_str() {
+                "ignore" => libc::SIG_IGN,
+                _ => libc::SIG_DFL,
+            };
+            if how == "nocldwait" {
+                action.sa_flags = libc::SA_NOCLDWAIT;
+            }
+            assert_eq!(
+                libc::sigaction(libc::SIGCHLD, &action, std::ptr::null_mut()),
+                0
+            );
+        }
+        let manager = std::env::var_os("PX_PROBE_MANAGER").unwrap();
+        let path = OsStr::new("/usr/bin:/bin");
+        let answer = ask(
+            Path::new(&manager),
+            OsStr::new("tool"),
+            path,
+            Duration::from_secs(10),
+        );
+        // SAFETY: a zeroed `sigaction` is valid; a null new action only queries.
+        let after = unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action);
+            action
+        };
+        let after = match () {
+            _ if after.sa_sigaction == libc::SIG_IGN => "ignore",
+            _ if after.sa_flags & libc::SA_NOCLDWAIT != 0 => "nocldwait",
+            _ => "default",
+        };
+        fs::write(report, format!("{answer:?}\n{after}\n")).unwrap();
+    }
+
+    /// A kernel without Landlock, imitated in a child process by a seccomp
+    /// filter that fails `landlock_create_ruleset` with `ENOSYS`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_landlock_no_manager_is_asked() {
+        let dir = TempDir::new().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let script = format!("#!/bin/sh\n: > '{}'\necho /answer\n", at("asked").display());
+        write_program(&at("manager"), &script);
+        let insn = |code: u32, jf: u8, k: u32| libc::sock_filter {
+            code: code as u16,
+            jt: 0,
+            jf,
+            k,
+        };
+        let ret = libc::BPF_RET | libc::BPF_K;
+        let filter = [
+            insn(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+            insn(
+                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                1,
+                libc::SYS_landlock_create_ruleset as u32,
+            ),
+            insn(ret, 0, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32),
+            insn(ret, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let mut helper = std::process::Command::new(std::env::current_exe().unwrap());
+        helper
+            .args(["--exact", "lock::probe::tests::ask_here", "--ignored"])
+            .env("PX_PROBE_MANAGER", at("manager"))
+            .env("PX_PROBE_REPORT", at("report"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: only `prctl` and `seccomp` on the filter built above.
+        unsafe {
+            helper.pre_exec(move || {
+                let program = libc::sock_fprog {
+                    len: filter.len() as u16,
+                    filter: filter.as_ptr().cast_mut(),
+                };
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::syscall(
+                        libc::SYS_seccomp,
+                        libc::SECCOMP_SET_MODE_FILTER,
+                        0,
+                        &raw const program,
+                    ) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        assert!(helper.status().unwrap().success());
+        assert_eq!(fs::read_to_string(at("report")).unwrap(), "Failed\n");
+        assert!(!at("asked").exists(), "the manager ran");
+    }
+
+    /// Child helper for `without_landlock_no_manager_is_asked`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run by without_landlock_no_manager_is_asked"]
+    fn ask_here() {
+        let Ok(report) = std::env::var("PX_PROBE_REPORT") else {
+            return;
+        };
+        let manager = std::env::var_os("PX_PROBE_MANAGER").unwrap();
+        let path = OsStr::new("/usr/bin:/bin");
+        let answer = ask(
+            Path::new(&manager),
+            OsStr::new("tool"),
+            path,
+            Duration::from_secs(10),
+        );
+        fs::write(report, format!("{answer:?}\n")).unwrap();
+    }
+
     /// Emulate the BPF filter over blocked syscalls, allowed syscalls, and foreign ABIs.
     #[cfg(target_os = "linux")]
     #[test]
     fn the_filter_refuses_those_calls_and_every_other_abi() {
-        let filter = refusals();
+        let Some(native) = NATIVE else {
+            eprintln!("SKIPPED: the probe does not run on this architecture");
+            return;
+        };
+        let filter = refusals(native);
         let run = |nr: u32, arch: u32| {
             let mut accumulator = 0;
             let mut at = 0;
@@ -635,7 +964,7 @@ mod tests {
         };
         let refuse = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
         for number in REFUSED {
-            assert_eq!(run(number as u32, NATIVE), refuse, "{number}");
+            assert_eq!(run(number as u32, native), refuse, "{number}");
         }
         let allowed = [
             libc::SYS_read,
@@ -645,11 +974,11 @@ mod tests {
         ];
         for number in allowed {
             assert_eq!(
-                run(number as u32, NATIVE),
+                run(number as u32, native),
                 libc::SECCOMP_RET_ALLOW,
                 "{number}"
             );
-            assert_eq!(run(number as u32 | X32, NATIVE), refuse, "x32 {number}");
+            assert_eq!(run(number as u32 | X32, native), refuse, "x32 {number}");
         }
         // i386 (`AUDIT_ARCH_I386`), where `socketcall` is syscall 102.
         for number in [102, libc::SYS_read as u32] {

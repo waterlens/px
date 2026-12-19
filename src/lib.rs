@@ -31,7 +31,7 @@ pub mod util;
 pub mod bridge_host;
 
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -50,8 +50,8 @@ pub fn run(argv0: &OsStr, args: Vec<OsString>) -> Result<Outcome> {
                 return sandbox::linux::run_bridge(&args[1..]).map(|never| match never {});
             }
             Some(types::CONNECT) => return connect::run(&args[1..]),
-            // Handled before loading config: `PX_CONFIG` may be stripped inside
-            // the sandbox, and the lock stub does not need config anyway.
+            // Before the config: a lock stub must run whatever state the config
+            // is in, and needs nothing from it.
             Some(types::LOCKED) => return lock::locked(&args[1..]).map(|never| match never {}),
             _ => {}
         }
@@ -65,7 +65,7 @@ pub fn run(argv0: &OsStr, args: Vec<OsString>) -> Result<Outcome> {
         Err(error) => {
             // Recover `target_env_vars` so target invocations are not misread as subcommands.
             let known = Config {
-                target_env_vars: config::target_env_vars(),
+                target_env_vars: config::target_env_vars(&error),
                 ..Config::default()
             };
             let needs_no_config = matches!(
@@ -103,16 +103,29 @@ fn exit_code(error: &anyhow::Error) -> Option<i32> {
     error.downcast_ref::<types::ExitError>().map(|e| e.code)
 }
 
-/// Everything px itself writes to stdout (`--help`, `--version`, `px init`,
-/// `px doctor`) goes through here; diagnostics stay on stderr.
+/// Everything px prints on stdout (`--help`, `--version`, `px init`, `px doctor`)
+/// goes through here, except the bytes `__connect` relays; diagnostics stay on
+/// stderr.
 fn print_text(text: &str) -> Outcome {
-    let _ = std::io::stdout().write_all(text.as_bytes());
-    Outcome::Exited(0)
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        // A reader that stopped early (`px doctor | head -1`) has what it wanted.
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+            util::error_line(format_args!("cannot write to stdout: {error}"));
+            Outcome::Exited(1)
+        }
+        _ => Outcome::Exited(0),
+    }
 }
 
 fn print_report((text, failed): (String, bool)) -> Outcome {
-    print_text(&text);
-    Outcome::Exited(failed.into())
+    match print_text(&text) {
+        Outcome::Exited(0) => Outcome::Exited(failed.into()),
+        unwritten => unwritten,
+    }
 }
 
 /// Already inside a px sandbox: the proxy, the environment and the kernel

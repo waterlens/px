@@ -27,6 +27,16 @@ jobs:
         with:
           persist-credentials: false
 
+      # The `px init` tests skip a shell that is not installed.
+      - name: Install zsh and fish
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y zsh fish
+          else
+            brew install fish
+          fi
+
       - run: cargo fmt --all -- --check
 
       - run: cargo clippy --all-targets --locked -- -D warnings
@@ -52,19 +62,23 @@ jobs:
             echo 'The tests did not run without namespaces.' >&2
             exit 1
           fi
+          if grep -m1 -E 'SKIPPED: no (zsh|fish)' test.log; then
+            exit 1
+          fi
 
       - name: Allow user namespaces
         if: runner.os == 'Linux'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-      # Without namespaces the tests still pass, so look for the SKIPPED line.
+      # Without namespaces, zsh or fish the tests still pass, so look for the
+      # SKIPPED lines.
       # Linux also tests the musl build that the release ships: it has had
       # bugs of its own.
       - name: Test
         run: |
           run_tests() {
             cargo test --locked "$@" -- --show-output 2>&1 | tee test.log
-            if grep -m1 'SKIPPED for namespace mode' test.log; then
+            if grep -m1 -E 'SKIPPED for namespace mode|SKIPPED: no (zsh|fish)' test.log; then
               exit 1
             fi
           }

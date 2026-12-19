@@ -997,6 +997,39 @@ fn a_locked_program_runs_through_its_stub_without_a_restore_mount() {
     }
 }
 
+/// A locked program as the `#!` interpreter of a script, with no
+/// `restore_mounts` entry: Linux runs the stub as a nested interpreter. macOS
+/// runs no script as an interpreter (a documented limit): `execve` fails with
+/// ENOEXEC, and `execvp`, which px uses, hands the script to `/bin/sh`.
+#[test]
+fn a_script_whose_interpreter_is_locked_is_run_by_it_on_linux_only() {
+    for mode in modes() {
+        let supervisor = Supervisor::new(mode);
+        fs::create_dir_all(supervisor.work_path("bin")).unwrap();
+        let interpreter = supervisor.work_path("bin/printer");
+        let copied = Command::new("cp")
+            .arg("/bin/cat")
+            .arg(&interpreter)
+            .status();
+        assert!(copied.unwrap().success());
+        let (_, locked) = supervisor.lock(&interpreter);
+        let script = supervisor.work_path("bin/printed");
+        let text = format!("#!{}\necho run by sh\n", locked.display());
+        common::write_program(&script, &text, 0o755);
+        let output = supervisor.run(&script, &[]);
+        let printed = match cfg!(target_os = "macos") {
+            true => "run by sh\n",
+            false => &text,
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            printed,
+            "{mode:?}: {output:?}"
+        );
+        assert!(output.status.success(), "{mode:?}: {output:?}");
+    }
+}
+
 #[test]
 fn a_denied_locked_program_is_blocked_by_both_its_paths() {
     let strictest = platform::strictest();

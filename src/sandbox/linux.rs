@@ -133,8 +133,9 @@ fn enter_namespaces(
             && fs::symlink_metadata(path).is_err()
     };
     // Bind-mount each locked binary read-only over its stub (and over itself)
-    // so the target sees the real binary and cannot modify either path. Done
-    // before denied and hidden masks so those still win if they overlap.
+    // so the target sees the real binary and cannot modify it at either path
+    // (hard links elsewhere stay writable). Done before denied and hidden
+    // masks so those still win if they overlap.
     for (orig, locked) in restore.iter().filter(|(_, locked)| !gone(locked)) {
         // Re-verify in case `px unlock` or an upgrade ran after planning.
         if lock::locked_pair(locked).is_some_and(|(now, _)| now == *orig) {

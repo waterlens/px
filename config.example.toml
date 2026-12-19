@@ -38,4 +38,4 @@ prepend_args = ["--no-daemon"]       # 可选：固定放在用户参数之前
 env = { MYTOOL_HOME = "/path" }      # 可选：仅对该目标注入的环境变量
 # allow_tailscale = false            # 可选：覆盖全局的 allow_tailscale，allow_ssh 同理
 # shadow = false                     # 可选：px sync 不为该目标建软链接，适合只经 PX_TARGET 调用的目标
-# lock = true                        # 可选：px lock 将真实程序移到同目录的 .px-orig.<文件名>，原处换成仅在沙箱内放行的锁桩，直接按绝对路径运行也会拦住；px unlock 还原
+# lock = true                        # 可选：px lock 将真实程序移到同目录的 .px-orig.<文件名>，原处换成仅在沙箱内放行的锁桩，按原路径直接运行也会拦住（其他目录中的硬链接拦不住）；经 px 启动时自动补锁，px unlock 还原

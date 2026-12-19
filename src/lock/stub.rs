@@ -38,7 +38,8 @@ pub struct Names {
 }
 
 impl Names {
-    /// Returns `None` if `real` has no filename or non-empty parent directory.
+    /// Returns `None` if `real` has no file name or no parent directory (a bare
+    /// name such as `tool`).
     pub fn of(real: &Path) -> Option<Self> {
         let name = real.file_name()?.to_owned();
         let dir = real.parent().filter(|dir| !dir.as_os_str().is_empty())?;
@@ -111,10 +112,11 @@ fn prefixed(prefix: &str, name: &OsStr, suffix: &str) -> OsString {
 pub enum Orig {
     Absent,
     /// Hard link to the same inode: an interrupted lock stopped after linking
-    /// `real` to `orig` and before replacing `real` with a stub.
+    /// `real` to `orig`, or a reinstall linked the same file (such as from a
+    /// package store) over the stub.
     Link,
-    /// Same inode via a bind mount: inside a px mount sandbox where `orig` is
-    /// bind-mounted over the stub at `real`.
+    /// Same inode at a `real` the kernel reports as a mount root: inside px's
+    /// mount sandbox, where `orig` is bind-mounted over the stub.
     Covered,
     /// Different regular file (an older version left behind after a package upgrade).
     Other,
@@ -131,36 +133,52 @@ pub fn orig(names: &Names, meta: &Metadata) -> io::Result<Orig> {
     Ok(match () {
         _ if !found.is_file() => Orig::Strange,
         _ if id(&found) != id(meta) => Orig::Other,
-        _ if meta.nlink() == 1 || is_mount_root(&names.real) => Orig::Covered,
+        _ if is_mount_root(&names.real) => Orig::Covered,
         _ => Orig::Link,
     })
 }
 
-/// Whether `path` is a mount root (such as `restore_mounts` covering a stub
-/// with `.px-orig.<name>`, even when an external package store also hard-links
-/// the binary and keeps `nlink >= 2`).
+/// Whether the kernel says `path` is the root of a mount, as `restore_mounts`
+/// makes the locked path. False where it cannot say (not Linux, Linux before
+/// 5.8, `statx` refused); px's mount sandbox needs 5.13.
 #[cfg(target_os = "linux")]
 fn is_mount_root(path: &Path) -> bool {
     let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
         return false;
     };
+    let root = libc::STATX_ATTR_MOUNT_ROOT as u64;
+    let flags = libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT;
+    // Attributes come with any mask.
+    let mask: libc::c_uint = 0;
+    // The system call itself: no glibc or musl version needs a wrapper for it.
     // SAFETY: `path` is a live NUL-terminated C string and `buf` is valid zeroed storage.
     unsafe {
         let mut buf: libc::statx = std::mem::zeroed();
-        let rc = libc::statx(
+        let rc = libc::syscall(
+            libc::SYS_statx,
             libc::AT_FDCWD,
             path.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-            libc::STATX_MNT_ID,
-            &mut buf,
+            flags,
+            mask,
+            &raw mut buf,
         );
-        rc == 0 && (buf.stx_attributes & (libc::STATX_ATTR_MOUNT_ROOT as u64)) != 0
+        rc == 0 && buf.stx_attributes_mask & buf.stx_attributes & root != 0
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn is_mount_root(_path: &Path) -> bool {
     false
+}
+
+/// Hard links of the program kept at `names.orig` beyond that one (in a
+/// package store, a platform package), which run it without the stub; 0 if
+/// there is no such regular file. A bind mount does not change the count.
+pub fn other_links(names: &Names) -> u64 {
+    match fs::symlink_metadata(&names.orig) {
+        Ok(meta) if meta.is_file() => meta.nlink().saturating_sub(1),
+        _ => 0,
+    }
 }
 
 /// Whether `orig` is a regular file other than a lock stub.
@@ -257,18 +275,20 @@ pub fn script(path: &Path, meta: &Metadata) -> io::Result<Option<Vec<u8>>> {
     Ok((small && content.starts_with(b"#!")).then_some(content))
 }
 
-/// Read up to `limit` bytes from `path` with `O_NOFOLLOW | O_NONBLOCK`,
-/// rejecting symlinks, directories, and FIFOs without blocking.
+/// Read up to `limit` bytes from `path` if it is a regular file. Anything else
+/// is not even opened: opening a tty or a watchdog has effects of its own.
 fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let not_a_file = || io::Error::new(ErrorKind::InvalidInput, "not a regular file");
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(not_a_file());
+    }
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
+    // Again, in case it was replaced in between.
     if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
+        return Err(not_a_file());
     }
     let mut content = Vec::new();
     File::take(file, limit).read_to_end(&mut content)?;
@@ -278,6 +298,7 @@ fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
+    use std::time::Duration;
 
     use super::*;
     use crate::tempdir::TempDir;
@@ -443,9 +464,17 @@ mod tests {
         fs::create_dir(&names.orig).unwrap();
         assert_eq!(check(), Orig::Strange);
         fs::remove_dir(&names.orig).unwrap();
+        std::os::unix::fs::symlink(&real, &names.orig).unwrap();
+        assert_eq!(check(), Orig::Strange);
+        fs::remove_file(&names.orig).unwrap();
 
         fs::write(&names.orig, "v0").unwrap();
         assert_eq!(check(), Orig::Other);
+        // Same inode with `nlink == 1` where no mount is, as a file system that
+        // miscounts links would show it: never `Covered`, which takes a bind mount.
+        let alone = fs::symlink_metadata(&names.orig).unwrap();
+        assert_eq!(alone.nlink(), 1);
+        assert_eq!(orig(&names, &alone).unwrap(), Orig::Link);
         fs::remove_file(&names.orig).unwrap();
 
         fs::hard_link(&real, &names.orig).unwrap();
@@ -453,11 +482,95 @@ mod tests {
         // Even with an extra external hard link (`nlink == 3`), a non-mount hard link is `Orig::Link`.
         fs::hard_link(&real, dir.path().join("store")).unwrap();
         assert_eq!(check(), Orig::Link);
+    }
 
-        #[cfg(target_os = "linux")]
-        {
-            assert!(is_mount_root(Path::new("/")));
-            assert!(!is_mount_root(&real));
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_kernel_tells_a_mount_root() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "").unwrap();
+        assert!(!is_mount_root(&file));
+        assert!(!is_mount_root(&dir.path().join("missing")));
+        // The mount the temp dir is on, as this process sees it: `/` is none
+        // in a plain chroot.
+        let root = dir.path().canonicalize().unwrap();
+        let info = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        let point = info
+            .lines()
+            .filter_map(|line| line.split(' ').nth(4))
+            .map(|point| {
+                let point = point.replace("\\040", " ").replace("\\011", "\t");
+                PathBuf::from(point.replace("\\012", "\n").replace("\\134", "\\"))
+            })
+            .filter(|point| root.starts_with(point))
+            .max_by_key(|point| point.as_os_str().len());
+        match point {
+            Some(point) => assert!(is_mount_root(&point), "{point:?}"),
+            None => eprintln!(
+                "SKIPPED: no mount of {} in /proc/self/mountinfo",
+                root.display()
+            ),
         }
+    }
+
+    #[test]
+    fn other_links_counts_every_other_name_of_the_program() {
+        let dir = TempDir::new().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::create_dir(at("pkg")).unwrap();
+        let names = Names::of(&at("pkg/tool")).unwrap();
+        assert_eq!(other_links(&names), 0);
+        fs::create_dir(&names.orig).unwrap();
+        assert_eq!(other_links(&names), 0);
+        fs::remove_dir(&names.orig).unwrap();
+
+        fs::write(
+            &names.real,
+            text(Path::new("/px"), &names.real, &names.orig),
+        )
+        .unwrap();
+        fs::write(&names.orig, "program").unwrap();
+        assert_eq!(other_links(&names), 0);
+        fs::hard_link(&names.orig, at("store")).unwrap();
+        assert_eq!(other_links(&names), 1);
+        // A lock that stopped after linking: `real` runs the program too.
+        fs::remove_file(&names.real).unwrap();
+        fs::hard_link(&names.orig, &names.real).unwrap();
+        let meta = fs::symlink_metadata(&names.real).unwrap();
+        assert_eq!(orig(&names, &meta).unwrap(), Orig::Link);
+        assert_eq!(other_links(&names), 2);
+    }
+
+    #[test]
+    fn what_is_not_a_regular_file_is_not_even_opened() {
+        let dir = TempDir::new().unwrap();
+        let fifo = dir.path().join("fifo");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a live NUL-terminated C string.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        // A writer waits in `open` until something opens the FIFO for reading.
+        let (done, opened) = std::sync::mpsc::channel();
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                let file = OpenOptions::new().write(true).open(&fifo);
+                done.send(()).unwrap();
+                file
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let error = is_stub(&fifo).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+        let waiting = opened.recv_timeout(Duration::from_millis(200));
+        assert!(waiting.is_err(), "the FIFO was opened");
+        let _reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        opened.recv().unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(is_stub(Path::new("/dev/null")).is_err());
     }
 }

@@ -30,7 +30,7 @@ use record::Record;
 use resolve::{Resolved, Resolver};
 use stub::Names;
 
-/// Timeout for `<manager> which <name>` when resolving a version-manager shim.
+/// Time all `<manager> which <name>` probes of one resolution may take together.
 const MANAGER_LIMIT: Duration = Duration::from_secs(5);
 
 /// Read-only lock and `PATH` state for one target.
@@ -38,8 +38,11 @@ const MANAGER_LIMIT: Duration = Duration::from_secs(5);
 pub struct Inspection {
     /// Resolved target binary, or why resolution failed.
     pub found: std::result::Result<Found, String>,
-    /// Other executables of the same name further down `PATH` (distinct inodes).
+    /// Other `PATH` entries of the same name that lead to another file.
     pub others: Vec<Other>,
+    /// `.px-orig.<name>` still holding the program of a lock whose stub is
+    /// gone, when `found` is an error for that reason; `px unlock` puts it back.
+    pub stranded: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,15 +53,19 @@ pub struct Found {
     /// version-manager shims.
     pub real: PathBuf,
     pub status: Status,
+    /// Hard links of the locked program in other directories, which run it
+    /// without the stub (0 unless `status` is `Locked` or `Outdated`).
+    pub other_links: u64,
 }
 
 /// Lock state at `Found::real`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
-    /// Current stub in place with `.px-orig.<name>` beside it.
+    /// Current stub in place with `.px-orig.<name>` beside it (or, inside px's
+    /// mount sandbox, the original mounted over it).
     Locked,
-    /// Stub and `.px-orig.<name>` in place, but the stub points to a missing
-    /// or different `px` binary.
+    /// Stub and `.px-orig.<name>` in place, but the stub does not run this px
+    /// for this path (px gone or another, or the file moved).
     Outdated,
     /// Stub in place, but `.px-orig.<name>` is missing.
     Damaged,
@@ -76,8 +83,8 @@ pub struct Other {
 
 /// `px __locked <locked path> <original> <args...>`: exec `<original>` with
 /// `<locked path>` as `argv[0]` if the kernel confines this process
-/// (`sandbox::in_kernel_sandbox`); otherwise exit 126. Environment variables
-/// are ignored. Returns only on error.
+/// (`sandbox::in_kernel_sandbox`); otherwise exit 126. No environment
+/// variable affects the check. Returns only on error.
 pub fn locked(args: &[OsString]) -> Result<Infallible> {
     let [locked, orig, args @ ..] = args else {
         bail!("internal command, not meant to be run by hand");
@@ -165,7 +172,7 @@ fn lock_target(resolver: &Resolver, name: &str, bin: &Path, px: &Path, locks: &P
             Ok(mut session) => {
                 let mut resumed = session.resume(name);
                 resumed.extend(session.given_back());
-                ok &= report_undone(resumed, util::error_line);
+                ok &= report_undone(resumed, false);
             }
             Err(error) => {
                 let error = shown(&error);
@@ -184,7 +191,7 @@ fn lock_target(resolver: &Resolver, name: &str, bin: &Path, px: &Path, locks: &P
             Ok(resolved) => resolved,
             Err(reason) => {
                 let reason = hide_link(&reason);
-                let moved = moved(name, bin).map(|moved| format!("; {moved}"));
+                let moved = moved(name, bin, resolver.path).map(|moved| format!("; {moved}"));
                 let moved = moved.unwrap_or_default();
                 util::error_line(format_args!("cannot lock `{shown_name}`: {reason}{moved}"));
                 return false;
@@ -202,10 +209,10 @@ fn lock_target(resolver: &Resolver, name: &str, bin: &Path, px: &Path, locks: &P
             Ok(done) => {
                 let line = done_line(&done, shown_name, &resolved.real);
                 util::error_line(format_args!("{line}"));
-                return ok & report_undone(tidied, util::error_line);
+                return ok & report_undone(tidied, false);
             }
             Err(error) => {
-                ok &= report_undone(tidied, util::error_line);
+                ok &= report_undone(tidied, false);
                 if !retried && error.is::<Changed>() {
                     retried = true;
                     continue;
@@ -234,25 +241,40 @@ fn lock_one(locks: &Path, resolved: &Resolved, px: &Path, target: &str) -> (Resu
     (done, tidied)
 }
 
+/// The line for a locked `real`, with the hard links elsewhere that the lock
+/// does not cover.
 fn done_line(done: &Done, name: &str, real: &Path) -> String {
-    let real = real.display();
-    match done {
-        Done::Locked => format!("locked `{name}`: {real}"),
-        Done::Relocked => {
-            format!("locked `{name}` again, a new version had replaced its stub: {real}")
+    let others = Names::of(real).map_or(0, |names| stub::other_links(&names));
+    let line = {
+        let real = real.display();
+        match done {
+            Done::Locked => format!("locked `{name}`: {real}"),
+            Done::Relocked => {
+                format!("locked `{name}` again, a new version had replaced its stub: {real}")
+            }
+            Done::Renewed => format!("renewed the stub of `{name}`: {real}"),
+            Done::Finished => {
+                format!("locked `{name}`, finishing a lock that had stopped halfway: {real}")
+            }
+            Done::Already => format!("`{name}` is already locked: {real}"),
         }
-        Done::Renewed => format!("renewed the stub of `{name}`: {real}"),
-        Done::Finished => {
-            format!("locked `{name}`, finishing a lock that had stopped halfway: {real}")
-        }
-        Done::Already => format!("`{name}` is already locked: {real}"),
+    };
+    match others {
+        0 => line,
+        1 => format!("{line}; 1 other hard link to the file still runs it without px"),
+        others => format!("{line}; {others} other hard links to the file still run it without px"),
     }
 }
 
-/// Report each unlock or cleanup action; removed stale binaries are always
-/// logged to stderr. Paths here are canonical, so they cannot contain share
-/// links. Returns `false` on any error.
-fn report_undone(results: Tidied, say: fn(Arguments<'_>)) -> bool {
+/// Report each unlock or cleanup action on stderr. At a `start`, what keeps
+/// the program needs `PX_VERBOSE`; removals always show, errors as warnings.
+/// Paths here are canonical, so they cannot contain share links. Returns
+/// `false` on any error.
+fn report_undone(results: Tidied, start: bool) -> bool {
+    let say: fn(Arguments<'_>) = match start {
+        true => util::verbose,
+        false => util::error_line,
+    };
     let mut ok = true;
     for (real, result) in results {
         let orig = Names::of(&real).map(|names| names.orig).unwrap_or_default();
@@ -261,7 +283,7 @@ fn report_undone(results: Tidied, say: fn(Arguments<'_>)) -> bool {
             Ok(Undone::Unlocked) => say(format_args!("unlocked {real}")),
             Ok(Undone::Restored) => say(format_args!("put {real} back from {orig}")),
             Ok(Undone::Unlinked) => say(format_args!(
-                "removed {orig}, left over from a lock that stopped halfway"
+                "removed {orig}, a second link to the program at {real}"
             )),
             Ok(Undone::Outdated) => util::error_line(format_args!(
                 "removed {orig}: {real} has been updated since it was locked"
@@ -272,7 +294,9 @@ fn report_undone(results: Tidied, say: fn(Arguments<'_>)) -> bool {
             Ok(Undone::NotLocked | Undone::Gone) => {}
             Err(error) => {
                 ok = false;
-                say(format_args!("cannot unlock {real}: {}", shown(&error)));
+                let warning = if start { "warning: " } else { "" };
+                let error = shown(&error);
+                util::error_line(format_args!("{warning}cannot unlock {real}: {error}"));
             }
         }
     }
@@ -309,17 +333,19 @@ pub fn unlock_targets(config: &Config, names: &[String]) -> Result<Outcome> {
 /// when `named`, or all recorded paths otherwise). Returns `true` on any error.
 fn unlock_in(resolver: &Resolver, locks: &Path, targets: &[(&str, &Path)], named: bool) -> bool {
     let record = Record::read(&locks.join(record::FILE));
-    let mut files: Vec<(PathBuf, Option<&str>)> = Vec::new();
+    let mut found: Vec<(PathBuf, Option<&str>)> = Vec::new();
     for &(name, bin) in targets {
-        if let Ok(resolved) = resolver
+        match resolver
             .entry(bin)
             .and_then(|entry| resolver.resolve(&entry))
         {
-            files.push((resolved.real, Some(name)));
+            Ok(resolved) => found.push((resolved.real, Some(name))),
+            // A stub that is gone leaves nothing to resolve; the disk still knows.
+            Err(_) => found.extend(stranded(bin, resolver.path).map(|real| (real, Some(name)))),
         }
         // Include older recorded paths in case a version manager switched versions.
         if named {
-            files.extend(
+            found.extend(
                 record
                     .files_of(name)
                     .map(|path| (path.to_owned(), Some(name))),
@@ -327,18 +353,20 @@ fn unlock_in(resolver: &Resolver, locks: &Path, targets: &[(&str, &Path)], named
         }
     }
     if !named {
-        files.extend(record.files.keys().map(|path| (path.clone(), None)));
+        found.extend(record.files.keys().map(|path| (path.clone(), None)));
     }
-    let mut known = Vec::new();
-    files.retain(|(path, _)| {
-        // Skip untouched paths so unlocking an unlocked setup creates no data directory.
-        let touched = record.files.contains_key(path) || has_traces(path);
-        let new = touched && !known.contains(path);
-        known.push(path.clone());
-        new
-    });
+    // Each file once, with every target that leads to it.
+    let mut files: Vec<(PathBuf, Vec<&str>)> = Vec::new();
+    for (path, name) in found {
+        match files.iter_mut().find(|(known, _)| *known == path) {
+            Some((_, names)) => names.extend(name),
+            // Skip untouched paths so unlocking an unlocked setup creates no data directory.
+            None if !record.files.contains_key(&path) && !has_traces(&path) => {}
+            None => files.push((path, name.into_iter().collect())),
+        }
+    }
 
-    let mut said: Vec<Option<&str>> = Vec::new();
+    let (mut said, mut spoke) = (Vec::new(), false);
     let mut failed = false;
     if !files.is_empty() {
         let mut session = match Session::open(locks) {
@@ -349,27 +377,25 @@ fn unlock_in(resolver: &Resolver, locks: &Path, targets: &[(&str, &Path)], named
                 return true;
             }
         };
-        for (real, name) in files {
+        for (real, names) in files {
             let undone = session.unlock_file(&real);
             let quiet = matches!(undone, Ok(Undone::NotLocked | Undone::Gone));
             let mut lines = vec![(real, undone)];
             lines.extend(session.given_back());
             let quiet = quiet && lines.len() == 1;
-            failed |= !report_undone(lines, util::error_line);
+            failed |= !report_undone(lines, false);
             if !quiet {
-                said.push(name);
+                spoke = true;
+                said.extend(names);
             }
         }
     }
     if named {
-        for &(name, _) in targets
-            .iter()
-            .filter(|(name, _)| !said.contains(&Some(name)))
-        {
+        for &(name, _) in targets.iter().filter(|(name, _)| !said.contains(name)) {
             let name = hide_link(name);
             util::error_line(format_args!("`{name}` is not locked"));
         }
-    } else if said.is_empty() {
+    } else if !spoke {
         util::error_line(format_args!("nothing is locked"));
     }
     failed
@@ -391,10 +417,11 @@ fn has_traces(real: &Path) -> bool {
 /// `.px-orig.<name>` remains, append a recovery hint to `error` while keeping
 /// its exit code.
 pub fn explain(error: anyhow::Error, invocation: &Invocation) -> anyhow::Error {
+    let path = std::env::var_os("PATH").unwrap_or_default();
     let Some(moved) = invocation
         .target
         .as_deref()
-        .and_then(|name| moved(name, Path::new(&invocation.program)))
+        .and_then(|name| moved(name, Path::new(&invocation.program), &path))
     else {
         return error;
     };
@@ -404,14 +431,32 @@ pub fn explain(error: anyhow::Error, invocation: &Invocation) -> anyhow::Error {
     util::exit_error(code, format!("{error:#}; {moved}"))
 }
 
-/// Follow symlinks from `bin` (when it contains `/`); if the final target is
-/// missing while `.px-orig.<name>` holds a binary beside it, return a recovery hint.
-fn moved(name: &str, bin: &Path) -> Option<String> {
-    if !bin.as_os_str().as_bytes().contains(&b'/') {
-        return None;
+/// Recovery hint for a target whose stub is gone while its program is not.
+fn moved(name: &str, bin: &Path, path: &OsStr) -> Option<String> {
+    let orig = Names::of(&stranded(bin, path)?)?.orig;
+    let name = hide_link(name);
+    Some(format!(
+        "its program is at {}, `px unlock {name}` puts it back",
+        orig.display()
+    ))
+}
+
+/// The missing file whose `.px-orig.<name>` still holds the program of `bin`:
+/// where `bin` leads when it contains `/`, else where `<dir>/<bin>` first
+/// leads for a directory of `PATH = path` (`programs` skips dangling links).
+fn stranded(bin: &Path, path: &OsStr) -> Option<PathBuf> {
+    if bin.as_os_str().as_bytes().contains(&b'/') {
+        return stranded_at(std::path::absolute(bin).ok()?);
     }
-    let mut path = std::path::absolute(bin).ok()?;
-    // Follow up to 40 symlinks, matching the kernel's MAXSYMLINKS limit.
+    std::env::split_paths(path)
+        .filter(|dir| dir.is_absolute())
+        .find_map(|dir| stranded_at(dir.join(bin)))
+}
+
+/// Follow symlinks from `path` to a missing file whose `.px-orig.<name>` still
+/// holds a program, and return the missing path.
+fn stranded_at(mut path: PathBuf) -> Option<PathBuf> {
+    // Follow up to 40 symlinks, matching Linux's MAXSYMLINKS limit.
     for _ in 0..40 {
         match fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_symlink() => {
@@ -419,15 +464,8 @@ fn moved(name: &str, bin: &Path) -> Option<String> {
                 path = path.parent()?.join(target);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let dir = path.parent()?.canonicalize().ok()?;
-                let orig = Names::of(&dir.join(path.file_name()?))?.orig;
-                let name = hide_link(name);
-                return stub::holds_program(&orig).then(|| {
-                    format!(
-                        "its program is at {}, `px unlock {name}` puts it back",
-                        orig.display()
-                    )
-                });
+                let real = path.parent()?.canonicalize().ok()?.join(path.file_name()?);
+                return stub::holds_program(&Names::of(&real)?.orig).then_some(real);
             }
             _ => return None,
         }
@@ -440,40 +478,30 @@ fn moved(name: &str, bin: &Path) -> Option<String> {
 /// upgrade), logging warnings instead of failing. Returns `(orig, real)` for
 /// `Plan::restore_mounts` if the target is locked.
 pub fn prepare(invocation: &Invocation, program: &Path) -> Vec<(PathBuf, PathBuf)> {
-    let as_it_is = || {
-        program
+    if !invocation.lock {
+        return program
             .canonicalize()
             .map(|real| restore_pair(&real))
-            .unwrap_or_default()
-    };
-    if !invocation.lock {
-        return as_it_is();
+            .unwrap_or_default();
     }
     let target = invocation.target.as_deref().unwrap_or_default();
-    let (px, locks) = match paths::px().and_then(|px| Ok((px, paths::locks_dir()?))) {
-        Ok(setup) => setup,
-        Err(error) => {
-            let (target, error) = (hide_link(target), shown(&error));
-            util::error_line(format_args!(
-                "warning: cannot renew the lock of `{target}`: {error}"
-            ));
-            return as_it_is();
-        }
-    };
     let path = std::env::var_os("PATH").unwrap_or_default();
     let resolver = Resolver {
         path: &path,
         limit: MANAGER_LIMIT,
     };
-    renew(&resolver, program, target, &px, &locks)
+    renew(&resolver, program, target, &|| {
+        Ok((paths::px()?, paths::locks_dir()?))
+    })
 }
 
+/// `prepare` with a lock: `setup` gives px's path and the locks directory,
+/// asked only when a stub has to be written.
 fn renew(
     resolver: &Resolver,
     program: &Path,
     target: &str,
-    px: &Path,
-    locks: &Path,
+    setup: &dyn Fn() -> Result<(PathBuf, PathBuf)>,
 ) -> Vec<(PathBuf, PathBuf)> {
     let shown_target = hide_link(target);
     // Retry once if the file is replaced mid-lock.
@@ -505,10 +533,13 @@ fn renew(
                 let reason = hide_link(reason);
                 util::verbose(format_args!("`{shown_target}` is not locked: {reason}"));
             }
-            // Include `Damaged`: an interrupted lock can look damaged until `Session::open` settles temp files.
+            // `Damaged` too: an interrupted lock looks damaged until `lock_file` settles its temp files.
             Status::Outdated | Status::Unlocked | Status::Damaged => {
-                let (done, tidied) = lock_one(locks, &resolved, px, target);
-                report_undone(tidied, util::verbose);
+                let (done, tidied) = match setup() {
+                    Ok((px, locks)) => lock_one(&locks, &resolved, &px, target),
+                    Err(error) => (Err(error), Vec::new()),
+                };
+                report_undone(tidied, true);
                 match done {
                     Ok(done) => {
                         let line = done_line(&done, shown_target, real);
@@ -554,10 +585,16 @@ fn inspect_with(resolver: &Resolver, bin: &Path) -> Inspection {
     let main = resolver.entry(bin);
     let found = main.clone().and_then(|entry| {
         let resolved = resolver.resolve(&entry)?;
+        let locked = matches!(resolved.status, Status::Locked | Status::Outdated);
+        let other_links = match Names::of(&resolved.real) {
+            Some(names) if locked => stub::other_links(&names),
+            _ => 0,
+        };
         Ok(Found {
             entry,
             real: resolved.real,
             status: resolved.status,
+            other_links,
         })
     });
     let identity = |path: &Path| fs::metadata(path).ok().map(|meta| stub::id(&meta));
@@ -577,17 +614,28 @@ fn inspect_with(resolver: &Resolver, bin: &Path) -> Inspection {
         if main.as_ref().is_ok_and(|main| *main == entry) {
             continue;
         }
-        let Ok(real) = entry.canonicalize() else {
+        // Through shims too: one that leads to the main file is no other program.
+        let Ok(resolved) = resolver.resolve(&entry) else {
             continue;
         };
-        let Some(id) = identity(&real).filter(|id| !seen.contains(id)) else {
+        if seen.contains(&resolved.id) {
             continue;
-        };
-        seen.push(id);
-        let locked = locked_pair(&real).is_some();
+        }
+        seen.push(resolved.id);
+        let locked = matches!(resolved.status, Status::Locked | Status::Outdated);
         others.push(Other { entry, locked });
     }
-    Inspection { found, others }
+    let stranded = match &found {
+        Ok(_) => None,
+        Err(_) => stranded(bin, resolver.path)
+            .and_then(|real| Names::of(&real))
+            .map(|names| names.orig),
+    };
+    Inspection {
+        found,
+        others,
+        stranded,
+    }
 }
 
 /// Return `(orig, real)` if canonical path `real` is a lock stub with its
@@ -625,6 +673,7 @@ mod testing {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
     use super::*;
@@ -641,7 +690,7 @@ mod tests {
     impl Tree {
         fn new() -> Self {
             let dir = TempDir::new().unwrap();
-            // macOS: /tmp is a symlink itself.
+            // macOS: the temp directory lies under a symlink.
             let root = dir.path().canonicalize().unwrap();
             for name in ["a", "b", "c", "bin"] {
                 fs::create_dir(root.join(name)).unwrap();
@@ -697,7 +746,14 @@ mod tests {
         symlink("../opt/tool", tree.at("bin/tool")).unwrap();
         let entry = tree.at("bin/tool");
         let (px, locks) = (tree.px.as_path(), tree.locks());
-        let renew = |px: &Path, entry: &Path| renew(&tree.resolver(), entry, "tool", px, &locks);
+        let asked = Cell::new(0);
+        let renew = |px: &Path, entry: &Path| {
+            let setup = || {
+                asked.set(asked.get() + 1);
+                Ok((px.to_owned(), locks.clone()))
+            };
+            renew(&tree.resolver(), entry, "tool", &setup)
+        };
         let orig = tree.at("opt/.px-orig.tool");
         let pair = vec![(orig.clone(), real.clone())];
         let names = Names::of(&real).unwrap();
@@ -705,10 +761,12 @@ mod tests {
         assert_eq!(renew(px, &entry), pair);
         assert!(stub::is_current(&names));
         assert!(fs::symlink_metadata(&entry).unwrap().is_symlink());
-        // Already current: neither creates the data directory nor rewrites the
-        // stub when given a different px path.
+        // Already current: asks for neither px nor the data directory, and
+        // keeps the stub when given a different px path.
         fs::remove_dir_all(tree.at("data")).unwrap();
+        let before = asked.get();
         assert_eq!(renew(Path::new("/usr/local/bin/px"), &entry), pair);
+        assert_eq!(asked.get(), before);
         assert!(!tree.at("data").exists());
         // With `lock = false`, `prepare` only inspects existing stubs.
         assert_eq!(prepare(&Invocation::default(), &entry), pair);
@@ -732,9 +790,17 @@ mod tests {
         let shared = tree.program("opt/shared", "binary");
         fs::hard_link(&shared, tree.at("opt/alias")).unwrap();
         fs::remove_dir_all(tree.at("data")).unwrap();
+        let before = asked.get();
         assert_eq!(renew(px, &shared), []);
+        assert_eq!(asked.get(), before);
         assert_eq!(prepare(&Invocation::default(), &shared), []);
         assert!(!tree.at("data").exists());
+
+        // Without px's path, a start leaves the program as it is.
+        let fresh = tree.program("opt/fresh", "fresh");
+        let lost = || -> Result<(PathBuf, PathBuf)> { bail!("cannot locate px itself") };
+        assert_eq!(super::renew(&tree.resolver(), &fresh, "fresh", &lost), []);
+        assert!(!is_stub(&fresh));
 
         // Cross-directory store hard links are locked while leaving the store entry untouched.
         let store = tree.program("vendor/mytool-linux-x64/mytool", "store-v1");
@@ -745,12 +811,20 @@ mod tests {
         symlink("../pkg/bin/mytool.exe", &pkg_entry).unwrap();
         let pkg_orig = tree.at("pkg/bin/.px-orig.mytool.exe");
         assert_eq!(
-            super::renew(&tree.resolver(), &pkg_entry, "mytool-pkg", px, &locks),
+            renew(px, &pkg_entry),
             vec![(pkg_orig.clone(), pkg_exe.clone())]
         );
         assert!(is_stub(&pkg_exe));
         assert_eq!(fs::read_to_string(&store).unwrap(), "store-v1");
         assert_eq!(fs::read_to_string(&pkg_orig).unwrap(), "store-v1");
+        // Which `px lock` and doctor count.
+        let line = done_line(&Done::Already, "mytool", &pkg_exe);
+        assert!(line.ends_with("; 1 other hard link to the file still runs it without px"));
+        fs::hard_link(&store, tree.at("vendor/second")).unwrap();
+        let line = done_line(&Done::Locked, "mytool", &pkg_exe);
+        assert!(line.ends_with("; 2 other hard links to the file still run it without px"));
+        let found = inspect_with(&tree.resolver(), &pkg_entry).found.unwrap();
+        assert_eq!((found.status, found.other_links), (Status::Locked, 2));
     }
 
     #[test]
@@ -765,6 +839,7 @@ mod tests {
             entry: tree.at("a/tool"),
             real: real.clone(),
             status: Status::Unlocked,
+            other_links: 0,
         };
         let others = vec![Other {
             entry: copy.clone(),
@@ -775,6 +850,7 @@ mod tests {
             Inspection {
                 found: Ok(found.clone()),
                 others: others.clone(),
+                stranded: None,
             }
         );
         let found = Found {
@@ -786,6 +862,7 @@ mod tests {
             Inspection {
                 found: Ok(found),
                 others,
+                stranded: None,
             }
         );
         assert_eq!(
@@ -793,6 +870,7 @@ mod tests {
             Inspection {
                 found: Err("command not found: none".into()),
                 others: Vec::new(),
+                stranded: None,
             }
         );
     }
@@ -938,11 +1016,114 @@ mod tests {
                     orig.display()
                 )
             );
+            let inspection = inspect_with(&tree.resolver(), &program);
+            assert!(inspection.found.is_err());
+            assert_eq!(inspection.stranded.as_ref(), Some(&orig));
         }
-        // Bare command names and missing `.px-orig` backups produce no hint.
-        assert_eq!(moved("tool", Path::new("tool")), None);
+        // A bare name is looked for in `PATH` only; a missing `.px-orig` gives no hint.
+        assert_eq!(moved("tool", Path::new("tool"), &tree.path), None);
         fs::remove_file(&orig).unwrap();
-        assert_eq!(moved("tool", &real), None);
+        assert_eq!(moved("tool", &real, &tree.path), None);
+        assert_eq!(inspect_with(&tree.resolver(), &real).stranded, None);
+    }
+
+    #[test]
+    fn unlock_finds_a_program_whose_stub_is_gone_without_the_record() {
+        let tree = Tree::new();
+        let real = tree.program("opt/tool", "program");
+        let unlock = |name| unlock_in(&tree.resolver(), &tree.locks(), &[(name, &real)], true);
+        assert!(tree.lock("a", &real));
+        // A second target of the same file takes over its record entry.
+        assert!(tree.lock("b", &real));
+        fs::remove_file(&real).unwrap();
+        assert!(!unlock("a"));
+        assert_eq!(fs::read_to_string(&real).unwrap(), "program");
+        // Nor is an unreadable record needed.
+        assert!(tree.lock("a", &real));
+        fs::remove_file(&real).unwrap();
+        fs::write(tree.locks().join(record::FILE), "garbage").unwrap();
+        assert!(!unlock("a"));
+        assert_eq!(fs::read_to_string(&real).unwrap(), "program");
+        assert_eq!(fs::read_dir(tree.at("opt")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_program_found_by_name_whose_stub_is_gone_is_found_without_the_record() {
+        // Directly in a `PATH` directory, and behind a symlink in one.
+        for linked in [false, true] {
+            let tree = Tree::new();
+            let real = match linked {
+                false => tree.program("c/tool", "program"),
+                true => {
+                    symlink("../opt/tool.exe", tree.at("c/tool")).unwrap();
+                    tree.program("opt/tool.exe", "program")
+                }
+            };
+            // Earlier in `PATH`: a link to px, as in the shadow directory, and
+            // a dangling link with nothing of px's beside its end.
+            symlink(&tree.px, tree.at("a/tool")).unwrap();
+            symlink("../nowhere/tool", tree.at("b/tool")).unwrap();
+            let tool = Path::new("tool");
+            let unlock = |name| unlock_in(&tree.resolver(), &tree.locks(), &[(name, tool)], true);
+            let orig = Names::of(&real).unwrap().orig;
+            let lock_and_lose = || {
+                assert!(tree.lock("a", tool) && tree.lock("b", tool));
+                fs::remove_file(&real).unwrap();
+            };
+
+            lock_and_lose();
+            assert_eq!(stranded(tool, &tree.path), Some(real.clone()));
+            let inspection = inspect_with(&tree.resolver(), tool);
+            assert!(inspection.found.is_err());
+            assert_eq!(inspection.stranded.as_ref(), Some(&orig));
+            let hint = format!(
+                "its program is at {}, `px unlock a` puts it back",
+                orig.display()
+            );
+            assert_eq!(moved("a", tool, &tree.path), Some(hint));
+            // The record names `b`.
+            assert!(!unlock("a"));
+            assert_eq!(fs::read_to_string(&real).unwrap(), "program");
+            assert_eq!(stranded(tool, &tree.path), None);
+
+            lock_and_lose();
+            fs::write(tree.locks().join(record::FILE), "garbage").unwrap();
+            assert!(!unlock("b"));
+            assert_eq!(fs::read_to_string(&real).unwrap(), "program");
+            assert!(fs::symlink_metadata(&orig).is_err());
+        }
+    }
+
+    #[test]
+    fn a_shim_that_leads_to_the_program_is_no_other_copy_of_it() {
+        let tree = Tree::new();
+        let real = tree.program("opt/tool", "program");
+        symlink("../opt/tool", tree.at("a/tool")).unwrap();
+        // Identical shims in `b`; their manager names `opt/tool`.
+        let manager = tree.at("mgr/mgr");
+        fs::create_dir_all(manager.parent().unwrap()).unwrap();
+        let answer = format!(
+            "#!/bin/sh\n[ \"$1\" = which ] && echo '{}'\n",
+            real.display()
+        );
+        testing::write_program(&manager, &answer);
+        let shim = format!(
+            "#!/bin/sh\nexec \"{}\" exec \"${{0##*/}}\" \"$@\"\n",
+            manager.display()
+        );
+        for name in ["b/tool", "b/other"] {
+            tree.program(name, &shim);
+        }
+        let copy = tree.program("c/tool", "copy");
+        assert!(tree.lock("tool", Path::new("tool")));
+        let others = |bin: &Path| inspect_with(&tree.resolver(), bin).others;
+        let other = |entry: &Path, locked| Other {
+            entry: entry.to_owned(),
+            locked,
+        };
+        assert_eq!(others(Path::new("tool")), [other(&copy, false)]);
+        // From the copy, the shim adds nothing to the locked `a/tool`.
+        assert_eq!(others(&copy), [other(&tree.at("a/tool"), true)]);
     }
 
     #[test]

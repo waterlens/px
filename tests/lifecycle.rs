@@ -25,7 +25,8 @@ const PATIENCE: Duration = Duration::from_secs(40);
 
 // ---------------------------------------------------------------- fixture
 
-/// A directory with a config, a fake mihomo, a `TMPDIR` and a home for one px.
+/// A directory with a config, a fake mihomo and a `TMPDIR` for one px, whose
+/// `HOME` and `XDG_DATA_HOME` point in there too.
 struct Fixture {
     dir: PathBuf,
 }
@@ -276,10 +277,54 @@ fn stub_text(px: &Path, real: &Path) -> String {
 /// Expected `$0` for a locked script invoked via `entry`: `entry` when Linux
 /// mount namespaces bind-mount the original over the stub, otherwise `.px-orig.<name>`.
 fn locked_dollar_zero(namespaces: bool, entry: &Path) -> PathBuf {
-    match cfg!(target_os = "linux") && namespaces && namespaces_available() {
-        true => entry.to_owned(),
-        false => orig_of(&entry.canonicalize().unwrap()),
+    if cfg!(target_os = "linux") && namespaces {
+        if namespaces_available() {
+            return entry.to_owned();
+        }
+        eprintln!("SKIPPED for namespace mode: no unprivileged user namespaces, so no mounts");
     }
+    orig_of(&entry.canonicalize().unwrap())
+}
+
+/// A target script that runs `px <args>` with `XDG_DATA_HOME = <data>` when
+/// started as `run <data> <px> <args...>`, and otherwise prints
+/// `version|$0|<args>|` and exits with 3.
+fn runner(version: &str) -> String {
+    format!(
+        "#!/bin/sh\nif [ \"$1\" = run ]; then data=\"$2\"; shift 2; XDG_DATA_HOME=\"$data\" exec \"$@\"; fi\n\
+         printf '%s|' {version} \"$0\" \"$@\"\necho\nexit 3\n"
+    )
+}
+
+/// Inside the mount sandbox of `target`, whose program covers its stub:
+/// doctor shows `row`, and `px lock` and `px unlock` refuse and change nothing.
+fn assert_covered_inside(fixture: &Fixture, target: &str, row: &str) {
+    let data = fixture.dir.join("data");
+    let inside = |args: &[&str]| {
+        let run = ["run", data.to_str().unwrap(), env!("CARGO_BIN_EXE_px")];
+        fixture.run_target(target, &[&run[..], args].concat())
+    };
+    let doctor = inside(&["doctor"]);
+    assert!(doctor.stdout.contains(row), "{doctor:?}");
+    let state = |dirs: &[&str]| -> Vec<_> {
+        let dirs = dirs.iter().map(|dir| tree(&fixture.dir.join(dir)));
+        dirs.collect()
+    };
+    // `px lock` syncs the shadow directory first, so only `opt` stays as it was.
+    let before = state(&["opt"]);
+    let locked = inside(&["lock", target]);
+    assert_eq!(locked.status.code(), Some(1), "{locked:?}");
+    let refused = "px's sandbox shows the program at ";
+    assert!(locked.stderr.contains(refused), "{locked:?}");
+    assert!(state(&["opt"]) == before, "`px lock` changed files");
+    let before = state(&["opt", "data"]);
+    let unlocked = inside(&["unlock", target]);
+    assert_eq!(unlocked.status.code(), Some(1), "{unlocked:?}");
+    assert!(unlocked.stderr.contains(refused), "{unlocked:?}");
+    assert!(
+        state(&["opt", "data"]) == before,
+        "`px unlock` changed files"
+    );
 }
 
 /// Recursive snapshot of `(path, ino, mtime, content)` under `root`.
@@ -1266,8 +1311,8 @@ fn a_link_in_the_shadow_directory_starts_the_target() {
     }
 }
 
-/// Targets skipped by file locking (e.g. hard-linked binaries) still run
-/// silently without errors.
+/// Targets skipped by file locking (e.g. hard-linked to another command beside
+/// it) still run silently without errors.
 #[test]
 fn a_target_that_cannot_be_locked_starts_without_a_word() {
     both_modes("", |fixture| {
@@ -1297,8 +1342,7 @@ fn a_store_hard_linked_target_is_locked_and_covered_in_the_sandbox() {
         let fixture = Fixture::new(namespaces, "");
         let vendor = fixture.dir.join("opt/vendor/mytool-linux-x64/mytool");
         fs::create_dir_all(vendor.parent().unwrap()).unwrap();
-        let script = "#!/bin/sh\nif [ \"$1\" = run ]; then data=\"$2\"; shift 2; XDG_DATA_HOME=\"$data\" exec \"$@\"; fi\nprintf '%s|' v1 \"$0\" \"$@\"\necho\nexit 3\n";
-        common::write_program(&vendor, script, 0o755);
+        common::write_program(&vendor, &runner("v1"), 0o755);
         let vendor = vendor.canonicalize().unwrap();
         let vendor_bytes = fs::read(&vendor).unwrap();
         let vendor_ino = fs::metadata(&vendor).unwrap().ino();
@@ -1326,26 +1370,17 @@ fn a_store_hard_linked_target_is_locked_and_covered_in_the_sandbox() {
         assert_eq!(fs::read(&vendor).unwrap(), vendor_bytes);
         assert_eq!(fs::metadata(&vendor).unwrap().ino(), vendor_ino);
 
-        // Inside `mytool`'s own Linux mount-namespace sandbox, `.px-orig.mytool.exe`
-        // (`nlink == 2`) is bind-mounted over `mytool.exe` and must still be recognized
-        // as `Orig::Covered` (`Status::Locked` in `px doctor`, covered error in `px lock`).
-        if cfg!(target_os = "linux") && namespaces && namespaces_available() {
-            let px = env!("CARGO_BIN_EXE_px");
-            let data = fixture.dir.join("data");
-            let data = data.to_str().unwrap();
-            let doctor = fixture.run_target("mytool", &["run", data, px, "doctor"]);
-            assert!(
-                doctor
-                    .stdout
-                    .contains("  file_lock   OK    locked (stub -> .px-orig.mytool.exe)\n"),
-                "{doctor:?}"
-            );
-            let relock = fixture.run_target("mytool", &["run", data, px, "lock", "mytool"]);
-            assert_eq!(relock.status.code(), Some(1), "{relock:?}");
-            assert!(
-                relock.stderr.contains("px's sandbox shows the program at "),
-                "{relock:?}"
-            );
+        // `.px-orig.mytool.exe` has `nlink == 2` where it covers the stub.
+        if cfg!(target_os = "linux") && namespaces {
+            match namespaces_available() {
+                true => assert_covered_inside(
+                    &fixture,
+                    "mytool",
+                    "  file_lock   OK    locked (stub -> .px-orig.mytool.exe; 1 other hard link \
+                     is not locked)\n",
+                ),
+                false => eprintln!("SKIPPED for namespace mode: no unprivileged user namespaces"),
+            }
         }
 
         let unlocked = fixture.run(&["unlock", "mytool"]);
@@ -1354,6 +1389,33 @@ fn a_store_hard_linked_target_is_locked_and_covered_in_the_sandbox() {
         assert_eq!(fs::metadata(&real).unwrap().ino(), vendor_ino);
         fixture.assert_clean();
     }
+}
+
+/// The store test above with `nlink == 1`, the usual case.
+#[cfg(target_os = "linux")]
+#[test]
+fn inside_its_sandbox_a_locked_target_is_shown_locked_and_left_alone() {
+    if !namespaces_available() {
+        eprintln!("SKIPPED for namespace mode: no unprivileged user namespaces");
+        return;
+    }
+    let fixture = Fixture::new(true, "");
+    let real = fixture.dir.join("opt/tool");
+    fs::create_dir_all(real.parent().unwrap()).unwrap();
+    common::write_program(&real, &runner("v1"), 0o755);
+    let real = real.canonicalize().unwrap();
+    fixture.add_target("tool", &format!("bin = '{}'\nlock = true", real.display()));
+    let done = fixture.run_target("tool", &["x"]);
+    assert_eq!(
+        done.stdout,
+        format!("v1|{}|x|\n", real.display()),
+        "{done:?}"
+    );
+    assert_eq!(fs::metadata(orig_of(&real)).unwrap().nlink(), 1);
+    let row = "  file_lock   OK    locked (stub -> .px-orig.tool)\n";
+    assert_covered_inside(&fixture, "tool", row);
+    assert_eq!(locked_pair(&real), Some((orig_of(&real), real.clone())));
+    fixture.assert_clean();
 }
 
 /// When `.px-orig.<name>` is missing behind a stub, `px` warns and fails at
@@ -1493,7 +1555,10 @@ fn a_start_goes_on_without_a_manager_that_does_not_answer() {
     fixture.add_target("tool", &format!("bin = '{}'\nlock = true", shim.display()));
     let start = Instant::now();
     let done = fixture.run_target("tool", &["x"]);
-    assert!(start.elapsed() >= Duration::from_secs(5), "{done:?}");
+    let took = start.elapsed();
+    // A second 5 s budget would exceed this; fresh scripts start slowly on macOS.
+    let limit = Duration::from_secs(5)..Duration::from_secs(9);
+    assert!(limit.contains(&took), "{took:?}: {done:?}");
     thread::sleep(Duration::from_secs(8).saturating_sub(start.elapsed()));
     assert_eq!(fixture.record("late"), None, "the manager's child lived on");
     let warning = format!(
@@ -1601,6 +1666,100 @@ fn a_start_that_locks_another_copy_removes_what_the_first_left() {
         assert_eq!(left.count(), 0);
         fixture.assert_clean();
     }
+}
+
+/// The test above where what the first copy left cannot be removed: the start
+/// warns and goes on.
+#[test]
+fn a_start_warns_about_what_it_cannot_clean_up() {
+    // SAFETY: plain system call.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("SKIPPED: permissions do not apply to root");
+        return;
+    }
+    /// Makes a directory writable again, also when an assertion fails.
+    struct Writable<'a>(&'a Path);
+    impl Drop for Writable<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    for namespaces in [true, false] {
+        let fixture = Fixture::new(namespaces, "");
+        let first = fixture.program("first/tool", "first");
+        let second = fixture.program("second/tool", "second");
+        fixture.add_target("tool", "bin = 'tool'\nlock = true");
+        let rest = std::env::var_os("PATH").unwrap();
+        let dirs = ["bin", "opt/first", "opt/second"].map(|dir| fixture.dir.join(dir));
+        let path = std::env::join_paths(dirs.into_iter().chain(std::env::split_paths(&rest)));
+        let path = path.unwrap();
+        let run = || {
+            let mut command = fixture.target("tool", &[]);
+            Running::new(command.env("PATH", &path)).finish()
+        };
+        let done = run();
+        assert_eq!(done.status.code(), Some(3), "{done:?}");
+        assert!(locked_pair(&first).is_some());
+        fs::remove_file(&first).unwrap();
+        let dir = first.parent().unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = Writable(dir);
+
+        let done = run();
+        drop(writable);
+        let seen = locked_dollar_zero(namespaces, &fixture.dir.join("opt/second/tool"));
+        assert_eq!(
+            done.stdout,
+            format!("second|{}|\n", seen.display()),
+            "{done:?}"
+        );
+        assert_eq!(done.status.code(), Some(3), "{done:?}");
+        let warning = format!(
+            "px: warning: cannot unlock {}: cannot remove {}",
+            first.display(),
+            orig_of(&first).display()
+        );
+        let said = done.stderr.starts_with(&warning) && done.stderr.contains("Permission denied");
+        assert!(said && done.stderr.lines().count() == 1, "{done:?}");
+        assert!(locked_pair(&second).is_some());
+        assert!(fs::symlink_metadata(orig_of(&first)).is_ok());
+        fixture.assert_clean();
+    }
+}
+
+/// Two targets of one file: unlocking both says so once, and either name puts
+/// the program back after its stub is gone, which the record of the other name
+/// does not tell.
+#[test]
+fn two_targets_of_one_file_are_unlocked_by_either_name() {
+    let fixture = Fixture::new(false, "");
+    let real = fixture.program("tool", "v1");
+    let program = fs::read(&real).unwrap();
+    for name in ["one", "two"] {
+        fixture.add_target(name, &format!("bin = '{}'", real.display()));
+    }
+    let px = |args: &[&str]| {
+        let done = fixture.run(args);
+        assert!(done.status.success(), "{done:?}");
+        done.stderr
+    };
+    px(&["lock", "one", "two"]);
+    assert_eq!(
+        px(&["unlock", "one", "two"]),
+        format!("px: unlocked {}\n", real.display())
+    );
+    assert_eq!(fs::read(&real).unwrap(), program);
+
+    px(&["lock", "one", "two"]);
+    fs::remove_file(&real).unwrap();
+    let orig = orig_of(&real);
+    assert_eq!(
+        px(&["unlock", "one"]),
+        format!("px: put {} back from {}\n", real.display(), orig.display())
+    );
+    assert_eq!(fs::read(&real).unwrap(), program);
+    assert!(fs::symlink_metadata(&orig).is_err());
+    fixture.assert_clean();
 }
 
 // ---------------------------------------------------------------- helpers

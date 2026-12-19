@@ -1078,10 +1078,9 @@ fn the_tcp_controllers_of_mihomo_stay_out_of_reach() {
             true => (String::new(), controllers.join("\n")),
             false => (controllers.join("\n"), String::new()),
         };
-        let record = |name| fixture.record(name).unwrap_or_default();
         assert_eq!(
-            (record("controllers"), record("refused")),
-            (opened, refused)
+            (fixture.record("controllers"), fixture.record("refused")),
+            (Some(opened), Some(refused))
         );
         fixture.assert_clean();
     }
@@ -2105,7 +2104,11 @@ fn loopback() {
 /// Connect to the addresses it is given and to every controller of mihomo.
 fn probe() {
     let record = PathBuf::from(std::env::var("PX_TEST_RECORD").unwrap());
-    eventually("the controllers", || record.join("controllers").exists());
+    // Both: px stops mihomo once this ends, and the test reads both.
+    let written = |name| record.join(name).exists();
+    eventually("the controllers", || {
+        written("controllers") && written("refused")
+    });
     let opened = fs::read_to_string(record.join("controllers")).unwrap();
     let given = std::env::var("PX_TEST_ARGS").unwrap();
     for address in given.lines().chain(opened.lines()) {

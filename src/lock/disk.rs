@@ -27,7 +27,7 @@ const WAIT: Duration = Duration::from_secs(10);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Done {
     Locked,
-    /// Re-locked a binary replaced since it was previously locked.
+    /// Re-locked a binary replaced since it was locked.
     Relocked,
     /// Replaced an outdated stub (pointing to a missing/different px or path).
     Renewed,
@@ -739,7 +739,7 @@ fn remove_file(path: &Path) -> Result<()> {
     fs::remove_file(path).map_err(|error| failed(error, what()))
 }
 
-/// `error` with `what` as context, followed by advice where there is some.
+/// Wrap `error` with `what`, appending a sandbox hint on `EBUSY`.
 fn failed(error: io::Error, what: String) -> anyhow::Error {
     let advice = match error.raw_os_error() {
         // A mount point, such as px's sandbox puts over a locked program.

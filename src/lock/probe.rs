@@ -64,8 +64,8 @@ pub fn ask(manager: &Path, name: &OsStr, path: &OsStr, limit: Duration) -> Answe
         return Answer::Failed;
     };
     let ended = collect(&mut child, limit, &held);
-    // Also after an answer: what the manager left running goes with it. The
-    // manager may have left its group, and `wait` would then outlast `limit`.
+    // Kill the group even after exit so background children do not linger, and
+    // kill `pid` directly in case the manager left its group before timing out.
     if !matches!(ended, Ended::Gone) {
         // SAFETY: the child is not reaped yet (`exited` only looks, `waitable`
         // keeps the kernel from reaping it, and no other thread waits), so its
@@ -149,10 +149,10 @@ impl Drop for Held {
     }
 }
 
-/// `SIGCHLD` neither ignored nor with `SA_NOCLDWAIT` while a probe runs, as
-/// inherited from a parent that reaps automatically: the kernel would then
-/// reap the probe at once, and px would signal a PID that may be free. The
-/// inherited action is put back on drop.
+/// Keeps `SIGCHLD` waitable (neither `SIG_IGN` nor `SA_NOCLDWAIT`) while a
+/// probe runs, restoring any inherited auto-reap disposition on drop. Without
+/// this, the kernel could reap the probe on exit and let its PID be recycled
+/// before px signals it.
 struct Waitable {
     before: Option<libc::sigaction>,
 }

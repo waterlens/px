@@ -1,41 +1,41 @@
-# px 配置示例。复制到 ${XDG_CONFIG_HOME:-~/.config}/px/config.toml（或用 PX_CONFIG 指定路径）后按需修改。
-# 除 [targets.*].bin 外所有字段均可省略；写错的键名会直接报错。
+# px 配置示例。复制到 ${XDG_CONFIG_HOME:-~/.config}/px/config.toml（或通过 PX_CONFIG 指定路径）后按需修改。
+# 除 [targets.*].bin 外所有字段均可省略；未知键名会直接报错。
 
 default_node = "node_a"
-mihomo_template = "mihomo.yaml.tmpl" # 相对本文件所在目录或绝对路径；未配置或文件不存在时用内置模板
+mihomo_template = "mihomo.yaml.tmpl" # 相对本文件所在目录或绝对路径；未配置或文件不存在时使用内置模板
 scheme = "http"                      # "http" | "socks5h" | "socks5"（socks5 按 socks5h 处理，避免本地 DNS 泄漏）
-no_proxy = "localhost,127.0.0.1,::1" # 回环地址须保留，本机服务才能直连；私网地址交给 mihomo 规则拒绝，不必列出
-target_env_vars = ["PX_TARGET"]      # 直接运行 px 且没有 `-- <命令>` 时，依次从这些环境变量读取目标名
-linux_namespaces = true              # Linux：是否启用非特权 user/net/uts/mnt 命名空间加固
-allow_tailscale = true               # 经 mihomo 直连本机所在的 Tailscale 网络（100.64.0.0/10、fd7a:115c:a1e0::/48、MagicDNS 的 .ts.net 域名）；no_proxy 中与之重叠的条目会被去掉。不用 Tailscale 可关闭
-allow_ssh = true                     # ssh、scp、sftp 和 git 的 SSH 连接自动经过 mihomo，系统与用户的 ssh 配置照常生效
-deny_executables = [                 # 禁止执行的程序（命令名或绝对路径），对所有子孙进程生效；默认为空
+no_proxy = "localhost,127.0.0.1,::1" # 须保留回环地址以供本机服务直连；私网地址由 mihomo 规则拒绝，无需列出
+target_env_vars = ["PX_TARGET"]      # 直接运行 px 且未带 `-- <命令>` 时，依次从这些环境变量读取目标名
+linux_namespaces = true              # Linux：是否启用非特权 user/net/uts/mnt 命名空间隔离
+allow_tailscale = true               # 经 mihomo 直连本机所属 Tailscale 网络（100.64.0.0/10、fd7a:115c:a1e0::/48、MagicDNS 的 .ts.net 域名），并自动剔除 no_proxy 中的重叠项；未使用 Tailscale 时建议关闭
+allow_ssh = true                     # ssh、scp、sftp 及 git 的 SSH 连接自动经 mihomo 转发，系统与用户的 ssh 配置照常生效
+deny_executables = [                 # 禁止执行的程序（命令名或绝对路径），作用于所有子孙进程；默认为空
   "open", "osascript", "xdg-open", "gio", "sensible-browser"
 ]
-# mask_paths = ["/run/docker.sock"]  # 仅 Linux：额外遮罩的绝对路径，程序看不到原有内容；不用命名空间时只拒绝连接其中的 socket。systemd 与 D-Bus 的入口始终遮罩，无需填写
+# mask_paths = ["/run/docker.sock"]  # 仅 Linux：额外遮罩的绝对路径，沙箱内不可见；非命名空间模式下仅拒绝连接其中的 socket。systemd 与 D-Bus 入口默认已遮罩
 
 [env]
-mode = "allowlist"                   # "allowlist" 只保留 keep 中的变量 | "inherit" 继承全部
+mode = "allowlist"                   # "allowlist" 仅保留 keep 中的变量 | "inherit" 继承全部变量
 keep = ["HOME", "USER", "LOGNAME", "PATH", "TERM", "SHELL", "TMPDIR", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"]
-unset_prefixes = ["SSH_", "LC_"]     # 两种模式下都会剔除的变量名前缀，优先于 keep
-timezone = "America/Los_Angeles"     # 可选：导出 TZ
-locale = "C.UTF-8"                   # 可选：导出 LANG 与 LC_ALL
-set = { NODE_USE_ENV_PROXY = "1", BROWSER = "/usr/bin/false" } # 额外设置的变量
+unset_prefixes = ["SSH_", "LC_"]     # 两种模式下均剔除的变量名前缀，优先级高于 keep
+timezone = "America/Los_Angeles"     # 可选：设置并导出 TZ
+locale = "C.UTF-8"                   # 可选：设置并导出 LANG 与 LC_ALL
+set = { NODE_USE_ENV_PROXY = "1", BROWSER = "/usr/bin/false" } # 额外注入的环境变量
 
-# 节点分享链接含有凭据，建议 chmod 600 本文件。
+# 节点分享链接含凭据，建议执行 chmod 600 限制本文件权限。
 [nodes]
 node_a = "hysteria2://password@example.com:20000-50000/"
-node_b = "anytls://password@example.com:443/?sni=example.com" # anytls 省略端口时自动补 :443
+node_b = "anytls://password@example.com:443/?sni=example.com" # anytls 省略端口时默认使用 443
 node_c = "vless://uuid@example.com:443?encryption=none&security=reality&type=tcp#tag"
 
-# 运行 px sync 会在 ${XDG_DATA_HOME:-~/.local/share}/px/bin 下为各目标建立指向 px 的同名软链接；
-# 在 shell 启动文件末尾加入 eval "$(px init bash)"（zsh 换为 px init zsh，fish 用 px init fish | source），使该目录保持在 PATH 首位。
-# 也可手动建软链接，放入 PATH 中靠前的目录：ln -s "$(command -v px)" ~/.local/bin/mytool
+# 运行 px sync 会在 ${XDG_DATA_HOME:-~/.local/share}/px/bin 下为各目标创建指向 px 的同名软链接；
+# 在 shell 启动文件末尾加入 eval "$(px init bash)"（zsh 改用 px init zsh，fish 用 px init fish | source），使该目录保持在 PATH 首位。
+# 也可手动创建软链接并置于 PATH 前端目录：ln -s "$(command -v px)" ~/.local/bin/mytool
 [targets.mytool]
-bin = "/usr/local/bin/mytool-real"   # 真实程序的路径，或在 PATH 中查找的命令名
+bin = "/usr/local/bin/mytool-real"   # 真实程序路径，或在 PATH 中查找的命令名
 node = "node_b"                      # 可选：覆盖 default_node
-prepend_args = ["--no-daemon"]       # 可选：固定放在用户参数之前
+prepend_args = ["--no-daemon"]       # 可选：固定置于用户参数之前的附加参数
 env = { MYTOOL_HOME = "/path" }      # 可选：仅对该目标注入的环境变量
-# allow_tailscale = false            # 可选：覆盖全局的 allow_tailscale，allow_ssh 同理
-# shadow = false                     # 可选：px sync 不为该目标建软链接，适合只经 PX_TARGET 调用的目标
-# lock = true                        # 可选：px lock 将真实程序移到同目录的 .px-orig.<文件名>，原处换成仅在沙箱内放行的锁桩，按原路径直接运行也会拦住（其他目录中的硬链接拦不住）；经 px 启动时自动补锁，px unlock 还原
+# allow_tailscale = false            # 可选：覆盖全局 allow_tailscale，allow_ssh 同理
+# shadow = false                     # 可选：px sync 不为该目标创建软链接，适用于仅通过 PX_TARGET 调用的目标
+# lock = true                        # 可选：px lock 将原程序移至同目录 .px-orig.<文件名>，原路径替换为仅在沙箱内放行的锁桩以拦截直接调用（不含其他目录的硬链接）；经 px 启动时自动补锁，px unlock 还原

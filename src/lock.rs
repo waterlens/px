@@ -30,7 +30,7 @@ use record::Record;
 use resolve::{Resolved, Resolver};
 use stub::Names;
 
-/// Time all `<manager> which <name>` probes of one resolution may take together.
+/// Total time budget for all `<manager> which <name>` probes in one resolution.
 const MANAGER_LIMIT: Duration = Duration::from_secs(5);
 
 /// Read-only lock and `PATH` state for one target.
@@ -53,8 +53,9 @@ pub struct Found {
     /// version-manager shims.
     pub real: PathBuf,
     pub status: Status,
-    /// Hard links of the locked program in other directories, which run it
-    /// without the stub (0 unless `status` is `Locked` or `Outdated`).
+    /// Extra hard links to `.px-orig.<name>` (e.g. in a package store), which
+    /// run the program without the stub; 0 unless `status` is `Locked` or
+    /// `Outdated`.
     pub other_links: u64,
 }
 
@@ -266,8 +267,9 @@ fn done_line(done: &Done, name: &str, real: &Path) -> String {
     }
 }
 
-/// Report each unlock or cleanup action on stderr. At a `start`, what keeps
-/// the program needs `PX_VERBOSE`; removals always show, errors as warnings.
+/// Report each unlock or cleanup action on stderr. During target startup
+/// (`start`), routine restores and unlinks log only under `PX_VERBOSE`, while
+/// deleted stale backups always log and errors are prefixed with `warning: `.
 /// Paths here are canonical, so they cannot contain share links. Returns
 /// `false` on any error.
 fn report_undone(results: Tidied, start: bool) -> bool {
@@ -340,7 +342,7 @@ fn unlock_in(resolver: &Resolver, locks: &Path, targets: &[(&str, &Path)], named
             .and_then(|entry| resolver.resolve(&entry))
         {
             Ok(resolved) => found.push((resolved.real, Some(name))),
-            // A stub that is gone leaves nothing to resolve; the disk still knows.
+            // If the stub was deleted, resolution fails; check disk for a stranded `.px-orig`.
             Err(_) => found.extend(stranded(bin, resolver.path).map(|real| (real, Some(name)))),
         }
         // Include older recorded paths in case a version manager switched versions.
@@ -614,7 +616,7 @@ fn inspect_with(resolver: &Resolver, bin: &Path) -> Inspection {
         if main.as_ref().is_ok_and(|main| *main == entry) {
             continue;
         }
-        // Through shims too: one that leads to the main file is no other program.
+        // Resolve shims too so a shim for the same underlying binary is not listed as a duplicate.
         let Ok(resolved) = resolver.resolve(&entry) else {
             continue;
         };
@@ -817,7 +819,7 @@ mod tests {
         assert!(is_stub(&pkg_exe));
         assert_eq!(fs::read_to_string(&store).unwrap(), "store-v1");
         assert_eq!(fs::read_to_string(&pkg_orig).unwrap(), "store-v1");
-        // Which `px lock` and doctor count.
+        // `px lock` and `px doctor` report the extra hard links.
         let line = done_line(&Done::Already, "mytool", &pkg_exe);
         assert!(line.ends_with("; 1 other hard link to the file still runs it without px"));
         fs::hard_link(&store, tree.at("vendor/second")).unwrap();
@@ -1038,7 +1040,7 @@ mod tests {
         fs::remove_file(&real).unwrap();
         assert!(!unlock("a"));
         assert_eq!(fs::read_to_string(&real).unwrap(), "program");
-        // Nor is an unreadable record needed.
+        // Works even when `locks.json` is corrupt.
         assert!(tree.lock("a", &real));
         fs::remove_file(&real).unwrap();
         fs::write(tree.locks().join(record::FILE), "garbage").unwrap();

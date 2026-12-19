@@ -123,8 +123,8 @@ fn sync_in(
         }
     }
 
-    // Remove every other symlink: of deleted or `shadow = false` targets,
-    // foreign ones, and leftover `.px-sync.*` temps.
+    // Remove every other symlink: deleted or `shadow = false` targets, foreign
+    // links, and leftover `.px-sync.*` temps.
     let keep: BTreeSet<&OsStr> = wanted.iter().map(OsStr::new).collect();
     let mut stale = Vec::new();
     let reading = || format!("cannot read {}", dir.display());

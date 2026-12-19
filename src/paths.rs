@@ -72,8 +72,8 @@ pub fn px() -> Result<PathBuf> {
     px_with_origin().map(|(px, _)| px)
 }
 
-/// [`px`], and whether it is a `px` entry in `PATH` rather than a path taken
-/// from `current_exe()`, which an upgrade of px may remove.
+/// [`px`], paired with `true` when found as `px` in `PATH` and `false` when
+/// taken from `current_exe()` (which an upgrade may remove).
 pub fn px_with_origin() -> Result<(PathBuf, bool)> {
     let exe = std::env::current_exe().context("cannot locate px itself")?;
     stable(&std::env::var_os("PATH").unwrap_or_default(), &exe)

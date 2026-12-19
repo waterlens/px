@@ -138,9 +138,9 @@ pub fn orig(names: &Names, meta: &Metadata) -> io::Result<Orig> {
     })
 }
 
-/// Whether the kernel says `path` is the root of a mount, as `restore_mounts`
-/// makes the locked path. False where it cannot say (not Linux, Linux before
-/// 5.8, `statx` refused); px's mount sandbox needs 5.13.
+/// Whether the kernel reports `path` as a mount root (as `restore_mounts`
+/// makes the locked path). Returns `false` off Linux, before Linux 5.8, or
+/// if `statx` fails; px's mount sandbox requires Linux 5.13+.
 #[cfg(target_os = "linux")]
 fn is_mount_root(path: &Path) -> bool {
     let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
@@ -150,7 +150,7 @@ fn is_mount_root(path: &Path) -> bool {
     let flags = libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT;
     // Attributes come with any mask.
     let mask: libc::c_uint = 0;
-    // The system call itself: no glibc or musl version needs a wrapper for it.
+    // Direct syscall so this does not depend on a libc `statx` wrapper.
     // SAFETY: `path` is a live NUL-terminated C string and `buf` is valid zeroed storage.
     unsafe {
         let mut buf: libc::statx = std::mem::zeroed();
@@ -470,8 +470,9 @@ mod tests {
 
         fs::write(&names.orig, "v0").unwrap();
         assert_eq!(check(), Orig::Other);
-        // Same inode with `nlink == 1` where no mount is, as a file system that
-        // miscounts links would show it: never `Covered`, which takes a bind mount.
+        // Same inode with `nlink == 1` and no bind mount (e.g. a filesystem that
+        // does not track link counts): still `Orig::Link`, since `Covered` requires
+        // a mount root.
         let alone = fs::symlink_metadata(&names.orig).unwrap();
         assert_eq!(alone.nlink(), 1);
         assert_eq!(orig(&names, &alone).unwrap(), Orig::Link);
@@ -492,8 +493,8 @@ mod tests {
         fs::write(&file, "").unwrap();
         assert!(!is_mount_root(&file));
         assert!(!is_mount_root(&dir.path().join("missing")));
-        // The mount the temp dir is on, as this process sees it: `/` is none
-        // in a plain chroot.
+        // Test the mount containing the temp dir (`/` is not a mount root inside a
+        // plain chroot).
         let root = dir.path().canonicalize().unwrap();
         let info = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
         let point = info

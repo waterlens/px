@@ -581,7 +581,8 @@ fn a_config_that_does_not_load_is_read_only_once() {
     writer.join().unwrap().unwrap();
     drop(reader);
     let output = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-    // `MYTARGET` names a target, so this is not `px init` but a config error.
+    // `MYTARGET` routes this as a target invocation, so the broken config fails
+    // instead of running `px init`.
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("unknown field `bogus`"), "{stderr}");

@@ -25,7 +25,7 @@ const NOT_MANAGERS: [&str; 2] = ["/bin/sh", "/usr/bin/env"];
 pub struct Resolver<'a> {
     /// `PATH` used for bare command lookup and passed (cleaned) to version managers.
     pub path: &'a OsStr,
-    /// Time all `<manager> which <name>` probes of one resolution may take together.
+    /// Total time budget for all `<manager> which <name>` probes in one resolution.
     pub limit: Duration,
 }
 
@@ -142,9 +142,9 @@ impl Resolver<'_> {
                 "{shared}; more than {HOPS} version managers in a row"
             ));
         }
-        // Names of the links on the way do not count: `bin/mise` before `store/mise`
-        // looks like `npm/bin/mytool` before `mytool.exe`; px would rather ask the
-        // program itself (confined) than never ask a dispatcher.
+        // Ignore intermediate symlink names: `shims/node -> bin/mise -> store/mise`
+        // looks like `local/bin/mt -> npm/bin/mytool -> mytool.exe`, and probing the
+        // target binary (confined) is safer than skipping a dispatcher.
         let called = entry.file_name().into_iter();
         let program = is_program(real, called.chain(others.iter().map(Sharing::name)));
         let managers = managers(entry, real, meta, script.as_deref(), program);
@@ -442,8 +442,8 @@ pub fn in_app_bundle(path: &Path) -> bool {
 /// Candidate version managers for shim `real`: literal `exec` targets if
 /// `real` is a script; otherwise `<stem>` beside `<stem>-shim`,
 /// `<home>/bin/<name of home without a leading dot>` for `<home>/<dir>/<cmd>`
-/// (`~/.volta/bin/node` -> `~/.volta/bin/volta`), and `real` itself unless it
-/// is the `program` rather than a multi-call binary.
+/// (`~/.volta/bin/node` -> `~/.volta/bin/volta`), and `real` itself when
+/// `!program` (a multi-call binary such as `mise` or `rustup`).
 fn managers(
     entry: &Path,
     real: &Path,
@@ -484,7 +484,7 @@ fn managers(
         let Ok(found) = fs::metadata(candidate) else {
             return false;
         };
-        // The program itself, or `real` under the command's name, runs the command.
+        // Skip `real` when it is the target program itself or invoked under the command's name.
         let itself = id(&found) == id(meta) && (program || candidate.file_name() == command);
         let take = candidate.is_absolute()
             && executable(&found)
@@ -1011,8 +1011,8 @@ mod tests {
         assert!(!program("node", "/b/mise", &["npm", "npx"]));
     }
 
-    /// Write a program (no script to px: over 64 KiB) that appends `<name> <args>` to
-    /// `asked` whenever it runs and answers `which` with `answer`.
+    /// Write a program (over 64 KiB, so px treats it as a binary) that appends `<name> <args>`
+    /// to `asked` whenever it runs and answers `which` with `answer`.
     fn fake(tree: &Tree, path: &str, answer: Option<&Path>) -> PathBuf {
         let path = tree.at(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1124,9 +1124,9 @@ mod tests {
         assert_eq!(asked(&tree), "busybox which ls\n");
     }
 
-    /// A link under the file's own name on the way cannot be told from a
-    /// program's second name, so px errs towards asking: the dispatcher is
-    /// asked, and so is the program itself (confined) in the alias layout.
+    /// An intermediate symlink sharing the binary's name is indistinguishable
+    /// from an alias layout, so px probes in both cases: the dispatcher answers,
+    /// and the aliased program is probed inside the sandbox.
     #[test]
     fn the_names_of_links_on_the_way_do_not_make_the_file_the_program() {
         let tree = Tree::new();

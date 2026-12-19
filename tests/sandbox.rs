@@ -997,10 +997,10 @@ fn a_locked_program_runs_through_its_stub_without_a_restore_mount() {
     }
 }
 
-/// A locked program as the `#!` interpreter of a script, with no
-/// `restore_mounts` entry: Linux runs the stub as a nested interpreter. macOS
-/// runs no script as an interpreter (a documented limit): `execve` fails with
-/// ENOEXEC, and `execvp`, which px uses, hands the script to `/bin/sh`.
+/// A locked program used as a `#!` interpreter, with no `restore_mounts`
+/// entry: Linux runs the stub as a nested interpreter, while macOS rejects
+/// script interpreters (`execve` fails with `ENOEXEC`, and `execvp`, which px
+/// uses, falls back to `/bin/sh`).
 #[test]
 fn a_script_whose_interpreter_is_locked_is_run_by_it_on_linux_only() {
     for mode in modes() {

@@ -77,9 +77,9 @@ fn file() -> Result<(PathBuf, bool)> {
     }
 }
 
-/// A config file that was read but does not load. It carries the
-/// `target_env_vars` its text still names, so that the file is read once
-/// (`PX_CONFIG` may be a pipe).
+/// Config file that was read and rejected. Carries `target_env_vars`
+/// recovered from its text so the file is read once (`PX_CONFIG` may be a
+/// pipe).
 #[derive(Debug)]
 struct Invalid {
     message: String,
@@ -94,8 +94,8 @@ impl std::fmt::Display for Invalid {
 
 impl std::error::Error for Invalid {}
 
-/// Best-effort `target_env_vars` of a config that `load` refused, defaulting
-/// to `["PX_TARGET"]` when the file could not be read.
+/// Best-effort `target_env_vars` from a failed [`load`], defaulting to
+/// `["PX_TARGET"]`.
 pub fn target_env_vars(error: &anyhow::Error) -> Vec<String> {
     match error.downcast_ref::<Invalid>() {
         Some(invalid) => invalid.target_env_vars.clone(),
@@ -405,7 +405,7 @@ mod tests {
             "target_env_vars = [[\"MINE\"]]",
             "[env]\ntarget_env_vars = [\"MINE\"]",
             "target_env_var = [\"MINE\"]",
-            // Inside a table rather than at the top level.
+            // Inside a table, ignored by the top-level fallback scan.
             "[targets.x\ntarget_env_vars = [\"MINE\"]\n",
             "a = [\n[env]\ntarget_env_vars = [\"MINE\"]\n",
             // Multiline array in a broken file: single-line fallback skips it.
@@ -452,7 +452,7 @@ mod tests {
             path.display()
         );
         assert!(shown.starts_with(&expected), "{shown}");
-        // The names come from the text that was read, not from the file now.
+        // Removing the file proves `target_env_vars` uses the text `load_file` already read.
         std::fs::remove_file(&path).unwrap();
         assert_eq!(target_env_vars(&error), ["MINE"]);
         let unread = load_file(&path, true).unwrap_err();

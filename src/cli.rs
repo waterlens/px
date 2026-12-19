@@ -26,11 +26,11 @@ Usage:
                                         directory first in PATH
   px lock [TARGET...]                   sync, then replace each target's binary
                                         with a stub that runs it only inside a
-                                        sandbox (no TARGET: those with
+                                        sandbox (default: targets with
                                         `lock = true`)
-  px unlock [TARGET...]                 put locked binaries back (no TARGET:
-                                        all); a target with `lock = true` is
-                                        locked again when px next starts it
+  px unlock [TARGET...]                 restore locked binaries (default: all);
+                                        targets with `lock = true` are re-locked
+                                        when next started through px
   px doctor                             check px and each target
 
 Running a target passes every argument to it unchanged. A target is a

@@ -1667,8 +1667,8 @@ fn a_start_that_locks_another_copy_removes_what_the_first_left() {
     }
 }
 
-/// The test above where what the first copy left cannot be removed: the start
-/// warns and goes on.
+/// Like the test above, when the first copy's leftover `.px-orig` cannot be
+/// removed: startup warns and continues.
 #[test]
 fn a_start_warns_about_what_it_cannot_clean_up() {
     // SAFETY: plain system call.
@@ -1676,7 +1676,7 @@ fn a_start_warns_about_what_it_cannot_clean_up() {
         eprintln!("SKIPPED: permissions do not apply to root");
         return;
     }
-    /// Makes a directory writable again, also when an assertion fails.
+    /// Restores directory write permission on drop.
     struct Writable<'a>(&'a Path);
     impl Drop for Writable<'_> {
         fn drop(&mut self) {
@@ -1726,9 +1726,9 @@ fn a_start_warns_about_what_it_cannot_clean_up() {
     }
 }
 
-/// Two targets of one file: unlocking both says so once, and either name puts
-/// the program back after its stub is gone, which the record of the other name
-/// does not tell.
+/// Two targets sharing one file: unlocking both logs it once, and either name
+/// restores the program if the stub is deleted (even the name `locks.json`
+/// no longer maps the file to).
 #[test]
 fn two_targets_of_one_file_are_unlocked_by_either_name() {
     let fixture = Fixture::new(false, "");
@@ -2104,7 +2104,7 @@ fn loopback() {
 /// Connect to the addresses it is given and to every controller of mihomo.
 fn probe() {
     let record = PathBuf::from(std::env::var("PX_TEST_RECORD").unwrap());
-    // Both: px stops mihomo once this ends, and the test reads both.
+    // Wait for both files: px stops mihomo once this target exits, and the test reads both.
     let written = |name| record.join(name).exists();
     eventually("the controllers", || {
         written("controllers") && written("refused")

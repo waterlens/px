@@ -80,8 +80,13 @@ impl Names {
     }
 
     fn left(&self, kind: &str) -> io::Result<Vec<PathBuf>> {
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(error) if absent(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
         let mut found = Vec::new();
-        for entry in fs::read_dir(&self.dir)? {
+        for entry in entries {
             let name = entry?.file_name();
             if self.is_left(kind, &name) {
                 found.push(self.dir.join(name));
@@ -98,6 +103,22 @@ impl Names {
             .strip_prefix(prefix.as_bytes())
             .is_some_and(|pid| !pid.is_empty() && pid.iter().all(u8::is_ascii_digit))
     }
+}
+
+/// `lstat` of `path`, or `None` if nothing is there: no such file, or a
+/// directory on the way is missing or no directory (as for a recorded path
+/// whose version directory was deleted). Other errors stay errors.
+pub fn look(path: &Path) -> io::Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if absent(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `error` means there is nothing at the path, as for [`look`].
+fn absent(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
 
 fn prefixed(prefix: &str, name: &OsStr, suffix: &str) -> OsString {
@@ -125,10 +146,8 @@ pub enum Orig {
 }
 
 pub fn orig(names: &Names, meta: &Metadata) -> io::Result<Orig> {
-    let found = match fs::symlink_metadata(&names.orig) {
-        Ok(found) => found,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Orig::Absent),
-        Err(error) => return Err(error),
+    let Some(found) = look(&names.orig)? else {
+        return Ok(Orig::Absent);
     };
     Ok(match () {
         _ if !found.is_file() => Orig::Strange,
@@ -450,6 +469,34 @@ mod tests {
         }
         assert!(Names::of(Path::new("/")).is_none());
         assert!(Names::of(Path::new("tool")).is_none());
+    }
+
+    #[test]
+    fn nothing_is_there_below_a_directory_that_is_gone() {
+        let dir = TempDir::new().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        fs::write(at("file"), "").unwrap();
+        std::os::unix::fs::symlink("nowhere", at("dangling")).unwrap();
+        std::os::unix::fs::symlink("loop", at("loop")).unwrap();
+        assert!(look(&at("file")).unwrap().is_some());
+        for gone in [
+            "missing",
+            "missing/bin/tool",
+            "file/bin/tool",
+            "dangling/bin/tool",
+        ] {
+            assert!(look(&at(gone)).unwrap().is_none(), "{gone}");
+            let names = Names::of(&at(gone)).unwrap();
+            assert_eq!(names.temps().unwrap(), Vec::<PathBuf>::new(), "{gone}");
+            assert_eq!(names.drafts().unwrap(), Vec::<PathBuf>::new(), "{gone}");
+            assert_eq!(
+                orig(&names, &at("file").metadata().unwrap()).unwrap(),
+                Orig::Absent
+            );
+        }
+        // A loop is not "gone".
+        assert!(look(&at("loop/tool")).is_err());
+        assert!(Names::of(&at("loop/tool")).unwrap().temps().is_err());
     }
 
     #[test]

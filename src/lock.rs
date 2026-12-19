@@ -952,6 +952,83 @@ mod tests {
         assert_eq!(fs::read(&real).unwrap(), stub);
     }
 
+    /// Install `version` the way Homebrew does: `bin/mytool` leads into the
+    /// Cellar. Returns the program.
+    fn brew(tree: &Tree, version: &str) -> PathBuf {
+        let real = tree.program(&format!("Cellar/mytool/{version}/bin/mytool"), version);
+        let link = tree.at("bin/mytool");
+        let _ = fs::remove_file(&link);
+        symlink(format!("../Cellar/mytool/{version}/bin/mytool"), &link).unwrap();
+        real
+    }
+
+    /// The recorded files, sorted.
+    fn recorded(tree: &Tree) -> Vec<PathBuf> {
+        let record = Record::read(&tree.locks().join(record::FILE));
+        record.files.into_keys().collect()
+    }
+
+    #[test]
+    fn an_old_version_removed_by_an_upgrade_is_forgotten_without_a_word() {
+        let bin = |tree: &Tree| tree.at("bin/mytool");
+        let upgraded = || {
+            let tree = Tree::new();
+            let old = brew(&tree, "1.0.0");
+            assert!(tree.lock("mytool", &bin(&tree)));
+            let new = brew(&tree, "1.1.0");
+            fs::remove_dir_all(tree.at("Cellar/mytool/1.0.0")).unwrap();
+            (tree, old, new)
+        };
+
+        // `px lock`: the cleanup after the lock finds nothing to say.
+        let (tree, old, new) = upgraded();
+        let resolved = tree.resolver().resolve(&bin(&tree)).unwrap();
+        let (done, tidied) = lock_one(&tree.locks(), &resolved, &tree.px, "mytool");
+        assert_eq!(done.unwrap(), Done::Locked);
+        let tidied: Vec<_> = tidied
+            .into_iter()
+            .map(|(path, done)| (path, done.unwrap()))
+            .collect();
+        assert_eq!(tidied, [(old, Undone::Gone)]);
+        assert_eq!(recorded(&tree), std::slice::from_ref(&new));
+        assert!(tree.lock("mytool", &bin(&tree)));
+        assert_eq!(recorded(&tree), [new]);
+
+        // A start that locks the new version.
+        let (tree, _, new) = upgraded();
+        let locks = tree.locks();
+        let setup = || Ok((tree.px.clone(), locks.clone()));
+        let pair = vec![(
+            tree.at("Cellar/mytool/1.1.0/bin/.px-orig.mytool"),
+            new.clone(),
+        )];
+        assert_eq!(renew(&tree.resolver(), &bin(&tree), "mytool", &setup), pair);
+        assert_eq!(recorded(&tree), [new]);
+
+        // `px unlock` without names, before and after the new version is locked.
+        for locked in [false, true] {
+            let (tree, _, new) = upgraded();
+            if locked {
+                assert!(tree.lock("mytool", &bin(&tree)));
+            }
+            assert!(!unlock_in(&tree.resolver(), &tree.locks(), &[], false));
+            assert!(recorded(&tree).is_empty());
+            assert_eq!(fs::read_to_string(&new).unwrap(), "1.1.0");
+        }
+
+        // `px unlock mytool` with the old path in the record.
+        let (tree, _, new) = upgraded();
+        let target = [("mytool", bin(&tree))];
+        let targets: Vec<_> = target
+            .iter()
+            .map(|(name, bin)| (*name, bin.as_path()))
+            .collect();
+        assert!(!unlock_in(&tree.resolver(), &tree.locks(), &targets, true));
+        assert!(recorded(&tree).is_empty());
+        assert!(!tree.at("Cellar/mytool/1.0.0").exists());
+        assert_eq!(fs::read_to_string(&new).unwrap(), "1.1.0");
+    }
+
     #[test]
     fn a_lock_that_stopped_out_of_sight_is_found_by_the_record() {
         let tree = Tree::new();

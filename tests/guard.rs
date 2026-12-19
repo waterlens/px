@@ -226,6 +226,14 @@ impl Setup {
             Err(error) => panic!("{error}"),
         }
     }
+
+    /// Add `real` of `target` to `locks.json`, as an older px may have left it.
+    fn remember(&self, real: &Path, target: &str) {
+        let mut record = self.record();
+        record["version"] = 1.into();
+        record["files"][real.to_str().unwrap()] = target.into();
+        fs::write(self.at("data/px/locks/locks.json"), record.to_string()).unwrap();
+    }
 }
 
 impl Drop for Setup {
@@ -1854,6 +1862,178 @@ fn a_stub_without_its_program_is_left_alone() {
         assert_eq!(stderr.lines().count(), 1, "{stderr}");
     }
     assert_eq!(tree(&setup.root), before);
+}
+
+/// The new version of `brewed`, beside the old one as Homebrew installs it.
+const BREWED: &str = "Cellar/mytool/1.1.0/bin/mytool";
+
+/// Lock `bin/mytool -> ../Cellar/mytool/1.0.0/bin/mytool`, then upgrade as
+/// Homebrew does: install `new`, re-point the link, and let `retire` take the
+/// old version away. Returns the old and the new path.
+fn brewed(setup: &Setup, new: &str, retire: fn(&Setup)) -> (PathBuf, PathBuf) {
+    let old = setup.script("Cellar/mytool/1.0.0/bin/mytool", &version(1), 0o755);
+    fs::create_dir(setup.at("bin")).unwrap();
+    let entry = setup.at("bin/mytool");
+    symlink("../Cellar/mytool/1.0.0/bin/mytool", &entry).unwrap();
+    setup.config(&target("mytool", &entry, "lock = true"));
+    setup.px_ok(&["lock"]);
+    let new_path = setup.script(new, &version(2), 0o755);
+    fs::remove_file(&entry).unwrap();
+    symlink(Path::new("..").join(new), &entry).unwrap();
+    retire(setup);
+    (old, new_path)
+}
+
+/// Remove the old version's directory as a whole, as `brew upgrade` does.
+fn uninstalled(setup: &Setup) {
+    fs::remove_dir_all(setup.at("Cellar/mytool/1.0.0")).unwrap();
+}
+
+/// What is at `path`: whether it is a file, and its content.
+fn left_at(path: &Path) -> (Option<bool>, Option<Vec<u8>>) {
+    let kind = fs::symlink_metadata(path).map(|meta| meta.is_file());
+    (kind.ok(), fs::read(path).ok())
+}
+
+/// `px lock` after `brewed` locks `new` and forgets the old path without a
+/// word; `gone` (where the old version was) is left as it is.
+#[track_caller]
+fn assert_moved_on(setup: &Setup, new: &Path, gone: &Path) {
+    let left = left_at(gone);
+    let shadow = setup.shadow();
+    let locked = format!(
+        "px: {} is up to date\npx: locked `mytool`: {}\n",
+        shadow.display(),
+        new.display()
+    );
+    assert_eq!(setup.px_ok(&["lock"]), locked);
+    assert_eq!(
+        fs::read_to_string(new).unwrap(),
+        stub(&setup.px_link(), new)
+    );
+    assert_eq!(fs::read_to_string(orig_of(new)).unwrap(), version(2));
+    assert_eq!(names(new.parent().unwrap()), [".px-orig.mytool", "mytool"]);
+    let files = serde_json::json!({ new.to_str().unwrap(): "mytool" });
+    assert_eq!(setup.record()["files"], files);
+    // Nothing left to clean up next time.
+    let again = format!(
+        "px: {} is up to date\npx: `mytool` is already locked: {}\n",
+        shadow.display(),
+        new.display()
+    );
+    assert_eq!(setup.px_ok(&["lock"]), again);
+    assert_eq!(setup.record()["files"], files);
+    assert_eq!(left_at(gone), left);
+}
+
+#[test]
+fn lock_after_an_upgrade_that_removed_the_old_directory_forgets_the_old_path() {
+    let setup = Setup::new("brew-lock");
+    let (_, new) = brewed(&setup, BREWED, uninstalled);
+    assert_moved_on(&setup, &new, &setup.at("Cellar/mytool/1.0.0"));
+}
+
+#[test]
+fn an_old_path_under_a_file_or_a_removed_ancestor_is_forgotten_too() {
+    // A file where the old version's directory was.
+    let replaced = |setup: &Setup| {
+        uninstalled(setup);
+        fs::write(setup.at("Cellar/mytool/1.0.0"), "").unwrap();
+    };
+    // The whole `Cellar/mytool`, the new version installed elsewhere.
+    let pruned = |setup: &Setup| fs::remove_dir_all(setup.at("Cellar/mytool")).unwrap();
+    for (new, retire, gone) in [
+        (BREWED, replaced as fn(&Setup), "Cellar/mytool/1.0.0"),
+        ("opt/mytool/1.1.0/bin/mytool", pruned, "Cellar/mytool"),
+    ] {
+        let setup = Setup::new("brew-elsewhere");
+        let (_, new) = brewed(&setup, new, retire);
+        let gone = setup.at(gone);
+        let left = left_at(&gone);
+        assert_moved_on(&setup, &new, &gone);
+        let unlocked = format!("px: unlocked {}\n", new.display());
+        assert_eq!(setup.px_ok(&["unlock"]), unlocked);
+        assert_eq!(fs::read_to_string(&new).unwrap(), version(2));
+        assert_eq!(setup.record()["files"], serde_json::json!({}));
+        assert_eq!(left_at(&gone), left);
+    }
+}
+
+#[test]
+fn unlock_forgets_an_old_path_whose_directory_was_removed() {
+    let gone = |setup: &Setup| setup.at("Cellar/mytool/1.0.0");
+    // Before the new version was locked: the record holds the vanished path only.
+    for (unlock, said) in [
+        (&["unlock"][..], "px: nothing is locked\n"),
+        (&["unlock", "mytool"], "px: `mytool` is not locked\n"),
+    ] {
+        let setup = Setup::new("brew-unlock-old");
+        let (old, new) = brewed(&setup, BREWED, uninstalled);
+        let files = serde_json::json!({ old.to_str().unwrap(): "mytool" });
+        assert_eq!(setup.record()["files"], files);
+        assert_eq!(setup.px_ok(unlock), said, "{unlock:?}");
+        assert_eq!(fs::read_to_string(&new).unwrap(), version(2));
+        assert_eq!(names(new.parent().unwrap()), ["mytool"]);
+        assert_eq!(setup.record()["files"], serde_json::json!({}));
+        assert!(fs::symlink_metadata(gone(&setup)).is_err());
+    }
+    // After: old and new path, as the failed `px lock` of px 0.3.0 left them.
+    for unlock in [&["unlock"][..], &["unlock", "mytool"]] {
+        let setup = Setup::new("brew-unlock");
+        let (old, new) = brewed(&setup, BREWED, uninstalled);
+        run(&mut setup.px(&["lock"]));
+        setup.remember(&old, "mytool");
+        let record = setup.record();
+        let mut files: Vec<_> = record["files"].as_object().unwrap().keys().collect();
+        files.sort();
+        assert_eq!(files, [old.to_str().unwrap(), new.to_str().unwrap()]);
+        let unlocked = format!("px: unlocked {}\n", new.display());
+        assert_eq!(setup.px_ok(unlock), unlocked, "{unlock:?}");
+        assert_eq!(fs::read_to_string(&new).unwrap(), version(2));
+        assert_eq!(names(new.parent().unwrap()), ["mytool"]);
+        assert_eq!(setup.record()["files"], serde_json::json!({}));
+        assert!(fs::symlink_metadata(gone(&setup)).is_err());
+    }
+}
+
+/// Guard that takes every permission from a directory and gives `0755` back on drop.
+struct Closed(PathBuf);
+
+impl Closed {
+    fn new(dir: PathBuf) -> Self {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn an_old_directory_px_cannot_search_is_still_an_error() {
+    // SAFETY: `geteuid` cannot fail or touch memory.
+    if unsafe { libc::geteuid() } == 0 {
+        eprintln!("SKIPPED: root may search any directory");
+        return;
+    }
+    let setup = Setup::new("brew-closed");
+    let (old, new) = brewed(&setup, BREWED, |_| {});
+    let _closed = Closed::new(setup.at("Cellar/mytool/1.0.0"));
+    let stderr = quiet(&run(&mut setup.px(&["lock"])), 1);
+    let locked = format!("\npx: locked `mytool`: {}\n", new.display());
+    assert!(stderr.contains(&locked), "{stderr}");
+    let old_text = old.to_str().unwrap();
+    let failed = stderr
+        .lines()
+        .find(|line| line.starts_with("px: cannot ") && line.contains(old_text));
+    assert!(
+        failed.is_some_and(|line| line.ends_with("Permission denied (os error 13)")),
+        "{stderr}"
+    );
+    assert_eq!(setup.record()["files"][old_text], "mytool");
 }
 
 // ------------------------------------------------------------------ doctor

@@ -1726,6 +1726,55 @@ fn a_start_warns_about_what_it_cannot_clean_up() {
     }
 }
 
+/// A Homebrew upgrade re-points `bin` and removes the old version's directory
+/// (or leaves a file there): the next start locks the new version and quietly
+/// drops the old path from `locks.json`; the start after changes nothing.
+#[test]
+fn a_start_after_an_upgrade_forgets_the_version_whose_directory_is_gone() {
+    for namespaces in [true, false] {
+        for file_in_place in [false, true] {
+            let fixture = Fixture::new(namespaces, "");
+            let old = fixture.program("Cellar/tool/1.0.0/bin/tool", "1.0.0");
+            let link = fixture.dir.join("opt/bin/tool");
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink("../Cellar/tool/1.0.0/bin/tool", &link).unwrap();
+            fixture.add_target("tool", &format!("bin = '{}'\nlock = true", link.display()));
+            let done = fixture.run_target("tool", &[]);
+            assert_eq!(done.status.code(), Some(3), "{done:?}");
+            assert!(locked_pair(&old).is_some());
+
+            let new = fixture.program("Cellar/tool/1.1.0/bin/tool", "1.1.0");
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink("../Cellar/tool/1.1.0/bin/tool", &link).unwrap();
+            let version = fixture.dir.join("opt/Cellar/tool/1.0.0");
+            fs::remove_dir_all(&version).unwrap();
+            if file_in_place {
+                fs::write(&version, "").unwrap();
+            }
+
+            let seen = locked_dollar_zero(namespaces, &link);
+            let expected = format!("1.1.0|{}|x|\n", seen.display());
+            let done = fixture.run_target("tool", &["x"]);
+            let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+            assert_eq!(outcome, (Some(3), &*expected, ""), "{done:?}");
+            assert_eq!(locked_pair(&new), Some((orig_of(&new), new.clone())));
+            let record = fixture.dir.join("data/px/locks/locks.json");
+            let record: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(record).unwrap()).unwrap();
+            let files = serde_json::json!({ new.to_str().unwrap(): "tool" });
+            assert_eq!(record["files"], files);
+
+            let state = || ["opt", "data"].map(|dir| tree(&fixture.dir.join(dir)));
+            let before = state();
+            let done = fixture.run_target("tool", &["x"]);
+            let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+            assert_eq!(outcome, (Some(3), &*expected, ""), "{done:?}");
+            assert!(state() == before, "the third start changed files");
+            fixture.assert_clean();
+        }
+    }
+}
+
 /// Two targets sharing one file: unlocking both logs it once, and either name
 /// restores the program if the stub is deleted (even the name `locks.json`
 /// no longer maps the file to).

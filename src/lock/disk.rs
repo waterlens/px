@@ -50,6 +50,7 @@ pub enum Undone {
     Outdated,
     /// The target path is gone; removed the orphaned `.px-orig.<name>`.
     Vanished,
+    /// Nothing of px's at the target path or beside it, if its directory is there at all.
     Gone,
 }
 
@@ -101,16 +102,14 @@ enum State {
 
 fn state(names: &Names) -> Result<State> {
     let real = &names.real;
-    let meta = match fs::symlink_metadata(real) {
-        Ok(meta) if meta.is_file() => meta,
-        Err(error) if error.kind() != ErrorKind::NotFound => {
-            return Err(error).with_context(|| format!("cannot look at {}", real.display()));
-        }
+    let found = stub::look(real).with_context(|| format!("cannot look at {}", real.display()))?;
+    let meta = match found {
+        Some(meta) if meta.is_file() => meta,
         found => {
             return Ok(match (stub::holds_program(&names.orig), found) {
                 (false, _) => State::Nothing,
-                (true, Ok(_)) => State::Replaced,
-                (true, Err(_)) => State::Moved(marked(names)?),
+                (true, Some(_)) => State::Replaced,
+                (true, None) => State::Moved(marked(names)?),
             });
         }
     };
@@ -139,9 +138,7 @@ fn marked(names: &Names) -> Result<bool> {
 /// `real` with `.px-stub.*`, if the stub at `real` was later deleted: move the
 /// binary from `.px-stub.*` to `.px-orig.<name>` so `unlock` can restore it.
 fn reclaim(names: &Names) -> Result<()> {
-    let missing = |path: &Path| {
-        fs::symlink_metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound)
-    };
+    let missing = |path: &Path| matches!(stub::look(path), Ok(None));
     if !missing(&names.real) || !missing(&names.orig) {
         return Ok(());
     }
@@ -1621,6 +1618,143 @@ mod tests {
             record.files_of("tool").collect::<Vec<_>>(),
             [real.as_path()]
         );
+    }
+
+    /// Lock `Cellar/mytool/1.0.0/bin/mytool`, install 1.1.0 beside it and lock
+    /// that, the way Homebrew upgrades; returns `(old, new)`.
+    fn upgraded(tree: &Tree, session: &mut Session) -> (PathBuf, PathBuf) {
+        let old = tree.program("Cellar/mytool/1.0.0/bin/mytool", "v1", 0o755);
+        tree.lock(session, &old).unwrap();
+        let new = tree.program("Cellar/mytool/1.1.0/bin/mytool", "v2", 0o755);
+        assert_eq!(tree.lock(session, &new).unwrap(), Done::Locked);
+        (old, new)
+    }
+
+    type Delete = fn(&Path);
+
+    /// Ways the directory of an old version can be gone, applied under `Cellar/mytool`.
+    const DELETED: [(&str, Delete); 6] = [
+        ("version removed", |cellar| {
+            fs::remove_dir_all(cellar.join("1.0.0")).unwrap();
+        }),
+        ("its bin removed", |cellar| {
+            fs::remove_dir_all(cellar.join("1.0.0/bin")).unwrap();
+        }),
+        ("a file in its place", |cellar| {
+            fs::remove_dir_all(cellar.join("1.0.0")).unwrap();
+            fs::write(cellar.join("1.0.0"), "").unwrap();
+        }),
+        ("a dangling symlink in its place", |cellar| {
+            fs::remove_dir_all(cellar.join("1.0.0")).unwrap();
+            symlink("nowhere", cellar.join("1.0.0")).unwrap();
+        }),
+        ("a symlink to an empty directory in its place", |cellar| {
+            fs::remove_dir_all(cellar.join("1.0.0")).unwrap();
+            fs::create_dir(cellar.join("empty")).unwrap();
+            symlink("empty", cellar.join("1.0.0")).unwrap();
+        }),
+        ("removed with what an interrupted run left", |cellar| {
+            let bin = cellar.join("1.0.0/bin");
+            fs::write(bin.join(".px-stub.mytool.4000000"), "v1").unwrap();
+            fs::write(bin.join(".px-new.mytool.4000000"), "").unwrap();
+            fs::remove_dir_all(cellar.join("1.0.0")).unwrap();
+        }),
+    ];
+
+    #[test]
+    fn a_recorded_path_whose_directory_is_gone_is_forgotten_quietly() {
+        for (name, delete) in DELETED {
+            for unlock in [false, true] {
+                let tree = Tree::new();
+                let mut session = tree.session();
+                let (old, new) = upgraded(&tree, &mut session);
+                delete(&tree.at("Cellar/mytool"));
+                let done = match unlock {
+                    false => session.tidy("tool", &new),
+                    true => vec![(old.clone(), session.unlock_file(&old))],
+                };
+                let done: Vec<_> = done
+                    .into_iter()
+                    .map(|(path, done)| (path, done.unwrap()))
+                    .collect();
+                assert_eq!(done, [(old.clone(), Undone::Gone)], "{name}");
+                let files = tree.record();
+                assert_eq!(
+                    files.files_of("tool").collect::<Vec<_>>(),
+                    [new.as_path()],
+                    "{name}"
+                );
+                assert!(given_back(&mut session).is_empty(), "{name}");
+                // The next run has nothing left to do.
+                drop(session);
+                assert!(tree.session().tidy("tool", &new).is_empty(), "{name}");
+                assert!(!tree.at("Cellar/mytool/1.0.0/bin").is_dir(), "{name}");
+                assert_eq!(fs::read(&new).unwrap(), tree.stub(&new), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn resume_passes_over_a_recorded_path_whose_directory_is_gone() {
+        for (name, delete) in DELETED {
+            let tree = Tree::new();
+            let mut session = tree.session();
+            let (old, new) = upgraded(&tree, &mut session);
+            delete(&tree.at("Cellar/mytool"));
+            assert!(session.resume("tool").is_empty(), "{name}");
+            let mut files: Vec<_> = tree.record().files.into_keys().collect();
+            files.sort();
+            assert_eq!(files, [old.clone(), new.clone()], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_directory_that_is_there_but_cannot_be_looked_into_is_still_an_error() {
+        // SAFETY: `geteuid` cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        for loops in [false, true] {
+            let tree = Tree::new();
+            let mut session = tree.session();
+            let (old, new) = upgraded(&tree, &mut session);
+            let version = tree.at("Cellar/mytool/1.0.0");
+            if loops {
+                fs::remove_dir_all(&version).unwrap();
+                symlink("1.0.0", &version).unwrap();
+            } else if root {
+                eprintln!("SKIPPED for an unreadable directory: permissions do not apply to root");
+                continue;
+            } else {
+                fs::set_permissions(&version, Permissions::from_mode(0o000)).unwrap();
+            }
+            let tidied = session.tidy("tool", &new);
+            let unlocked = session.unlock_file(&old);
+            if !loops {
+                fs::set_permissions(&version, Permissions::from_mode(0o755)).unwrap();
+            }
+            let [(path, error)] = &tidied[..] else {
+                panic!("{tidied:?}");
+            };
+            assert_eq!(path, &old);
+            let error = format!("{:#}", error.as_ref().unwrap_err());
+            let unlocked = format!("{:#}", unlocked.unwrap_err());
+            for error in [error, unlocked] {
+                assert!(
+                    error.starts_with(&format!("cannot look at {}", old.display())),
+                    "{error}"
+                );
+            }
+            assert_eq!(tree.record().files.len(), 2, "loops: {loops}");
+        }
+    }
+
+    #[test]
+    fn a_file_to_lock_whose_directory_is_gone_is_an_error() {
+        let tree = Tree::new();
+        let mut session = tree.session();
+        let real = tree.at("Cellar/mytool/1.0.0/bin/mytool");
+        assert!(session.lock_file(&real, (0, 0), &tree.px, "tool").is_err());
+        assert!(!tree.at("Cellar").exists());
+        assert_eq!(tree.record(), Record::default());
     }
 
     /// Link the store's file over `real` the way a package manager installs it.

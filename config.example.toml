@@ -13,6 +13,7 @@ deny_executables = [                 # 禁止执行的程序（命令名或绝�
   "open", "osascript", "xdg-open", "gio", "sensible-browser"
 ]
 # mask_paths = ["/run/docker.sock"]  # 仅 Linux：额外遮罩的绝对路径，沙箱内不可见；非命名空间模式下仅拒绝连接其中的 socket。systemd 与 D-Bus 入口默认已遮罩
+# unsandboxed_executables = ["/bin/ps", "/usr/bin/top"] # 仅 macOS：放行 ps、top 等沙箱内无法启动的程序（绝对路径），路径链须属于 root 且对组和其他用户不可写；该程序及其子孙进程均在沙箱外运行
 
 [env]
 mode = "allowlist"                   # "allowlist" 仅保留 keep 中的变量 | "inherit" 继承全部变量
@@ -37,5 +38,6 @@ node = "node_b"                      # 可选：覆盖 default_node
 prepend_args = ["--no-daemon"]       # 可选：固定置于用户参数之前的附加参数
 env = { MYTOOL_HOME = "/path" }      # 可选：仅对该目标注入的环境变量
 # allow_tailscale = false            # 可选：覆盖全局 allow_tailscale，allow_ssh 同理
+# unsandboxed_executables = []       # 可选：替换全局 unsandboxed_executables，设为 [] 即清空
 # shadow = false                     # 可选：px sync 不为该目标创建软链接，适用于仅通过 PX_TARGET 调用的目标
 # lock = true                        # 可选：px lock 将原程序移至同目录 .px-orig.<文件名>，原路径替换为仅在沙箱内放行的锁桩以拦截直接调用（不含其他目录的硬链接）；经 px 启动时自动补锁，px unlock 还原

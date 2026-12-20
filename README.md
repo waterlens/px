@@ -163,6 +163,7 @@ px（父进程，不进沙箱）
 
 - **SSH（Linux 非命名空间模式及 macOS）：** 按绝对路径直接调用 `ssh` 或覆盖 `PATH` 的程序会绕过包装脚本，直连将遭内核拒绝。自动注入的 `GIT_SSH_COMMAND` 优先级高于 `git` 的 `core.sshCommand`。系统配置通过 `Include` 引入的文件若再次使用相对路径 `Include`，`ssh` 将按用户配置相对 `~/.ssh` 解析。
 - 沙箱内 `sudo` 等 setuid 程序无法提权（macOS 上的 `ps` 因含 setuid 位而无法启动）。Linux 沙箱内不支持运行 32 位 x86 程序，也不支持嵌套 `bwrap` 等用户命名空间沙箱；macOS Seatbelt 不支持嵌套，既不能在其他沙箱内运行 `px`，也不能在沙箱内调用 `sandbox-exec`。
+- macOS 上可通过 `unsandboxed_executables` 放行 `/bin/ps`、`/usr/bin/top` 等在 Seatbelt 沙箱内无法启动的程序（可全局配置，也可按目标覆盖）。程序的路径链（含中间软链接及各级父目录）须属于 `root` 且对组和其他用户不可写，否则 `px` 拒绝启动；`deny_executables` 优先级更高。放行的程序及其全部子进程均在 Seatbelt 沙箱外运行，不受网络与进程隔离约束，因此仅适用于不联网且不执行外部命令的只读系统工具，切勿填入 `sudo`、`crontab`、`traceroute` 或解释器。Linux 上该选项仅校验路径格式，运行时忽略。
 - 目标程序遗留的后台子进程不会随 `px` 退出，但仍受沙箱限制而无法联网。
 - Linux 需内核支持 Landlock（5.13 及以上）。
 - `px` 进程收到 `SIGKILL` 时会遗留权限为 `0700` 的临时目录（若在启动瞬间终止，目录内可能仍含节点链接）；macOS 上 `mihomo` 与目标进程亦不会自动退出，需手动终止。

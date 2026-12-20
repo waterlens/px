@@ -5,6 +5,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -13,7 +14,7 @@ use anyhow::Context;
 use crate::mihomo::Mihomo;
 use crate::signals::{self, Interrupted, Received, Signals};
 use crate::tempdir::TempDir;
-use crate::types::{self, Invocation, LISTEN_HOST, LoadedConfig, Outcome, Plan, Result};
+use crate::types::{self, Config, Invocation, LISTEN_HOST, LoadedConfig, Outcome, Plan, Result};
 use crate::{cli, lock, node, template, util};
 
 /// Run the target behind its own mihomo. Everything is cleaned up on return.
@@ -65,6 +66,7 @@ fn supervise(invocation: &Invocation, loaded: &LoadedConfig, signals: &Signals) 
         allow_ssh: invocation.allow_ssh.unwrap_or(config.allow_ssh),
         deny_executables: config.deny_executables.clone(),
         mask_paths: config.mask_paths.clone(),
+        unsandboxed_executables: unsandboxed_executables(invocation, config),
         restore_mounts,
         #[cfg(target_os = "linux")]
         linux: Some(isolation.plan),
@@ -102,6 +104,14 @@ fn supervise(invocation: &Invocation, loaded: &LoadedConfig, signals: &Signals) 
     }
     util::verbose(format_args!("started {} (pid {child})", program.display()));
     watch(child, &mut mihomo, signals)
+}
+
+/// The target's list replaces the config's, even when empty.
+fn unsandboxed_executables(invocation: &Invocation, config: &Config) -> Vec<PathBuf> {
+    invocation
+        .unsandboxed_executables
+        .clone()
+        .unwrap_or_else(|| config.unsandboxed_executables.clone())
 }
 
 /// Wait for the target while passing on signals, stops and continues.
@@ -300,5 +310,39 @@ mod isolation {
             })
             .context("cannot start a thread")?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::{OsStr, OsString};
+
+    use super::*;
+    use crate::types::Action;
+
+    #[test]
+    fn a_target_list_replaces_the_global_one_even_when_empty() {
+        let config: Config = toml::from_str(
+            "unsandboxed_executables = [\"/bin/ps\"]\n\
+             [targets.unset]\nbin = \"a\"\n\
+             [targets.own]\nbin = \"b\"\nunsandboxed_executables = [\"/usr/bin/top\"]\n\
+             [targets.none]\nbin = \"c\"\nunsandboxed_executables = []\n",
+        )
+        .unwrap();
+        let planned = |argv0: &str, args: &[&str]| {
+            let args = args.iter().map(OsString::from).collect();
+            match cli::route(OsStr::new(argv0), args, &config, &|_| None).unwrap() {
+                Action::Run(invocation) => unsandboxed_executables(&invocation, &config),
+                other => panic!("expected a program to run, not {other:?}"),
+            }
+        };
+        let global = [PathBuf::from("/bin/ps")];
+        assert_eq!(planned("unset", &[]), global);
+        assert_eq!(planned("own", &[]), [PathBuf::from("/usr/bin/top")]);
+        assert_eq!(planned("none", &[]), Vec::<PathBuf>::new());
+        assert_eq!(planned("px", &["--", "own"]), global);
+        let bare = Invocation::default();
+        let none = unsandboxed_executables(&bare, &Config::default());
+        assert_eq!(none, Vec::<PathBuf>::new());
     }
 }

@@ -123,6 +123,9 @@ pub struct Target {
     pub allow_tailscale: Option<bool>,
     #[serde(default)]
     pub allow_ssh: Option<bool>,
+    /// Replaces the global list, even when empty.
+    #[serde(default)]
+    pub unsandboxed_executables: Option<Vec<PathBuf>>,
     /// Create a `<name> -> px` symlink in the shadow directory during `px sync`.
     #[serde(default = "enabled")]
     pub shadow: bool,
@@ -155,6 +158,9 @@ pub struct Config {
     /// Linux: absolute paths hidden from the target, in addition to the
     /// entrances of the host's systemd and D-Bus.
     pub mask_paths: Vec<PathBuf>,
+    /// macOS: absolute paths of programs that run outside the sandbox, with
+    /// everything they start.
+    pub unsandboxed_executables: Vec<PathBuf>,
     pub env: EnvPolicy,
     pub nodes: BTreeMap<String, String>,
     pub targets: BTreeMap<String, Target>,
@@ -176,7 +182,7 @@ pub struct LoadedConfig {
 pub enum Action {
     /// `--help` / `--version`: text for stdout, exit 0.
     Print(String),
-    Run(Invocation),
+    Run(Box<Invocation>),
     Sync,
     Init(Shell),
     /// Validated `[targets]` names; empty when none were given on the CLI.
@@ -218,6 +224,8 @@ pub struct Invocation {
     /// `target.allow_tailscale` and `target.allow_ssh`, override the config.
     pub allow_tailscale: Option<bool>,
     pub allow_ssh: Option<bool>,
+    /// `target.unsandboxed_executables`, replaces the config's list.
+    pub unsandboxed_executables: Option<Vec<PathBuf>>,
     /// `--scheme`, overrides the config.
     pub scheme: Option<Scheme>,
     /// `--port`; random when absent.
@@ -238,6 +246,9 @@ pub struct Plan {
     pub allow_ssh: bool,
     pub deny_executables: Vec<String>,
     pub mask_paths: Vec<PathBuf>,
+    /// As configured; macOS checks and resolves them in `__enter-sandbox`.
+    #[serde(default)]
+    pub unsandboxed_executables: Vec<PathBuf>,
     /// `(original, stub)` pairs for locked binaries. In Linux mount namespaces
     /// `original` is bind-mounted read-only over `stub`; otherwise the stub
     /// execs `original` itself.

@@ -90,7 +90,7 @@ pub fn run(argv0: &OsStr, args: Vec<OsString>) -> Result<Outcome> {
         Action::Lock(names) => return lock::lock_targets(&loaded.config, &names),
         Action::Unlock(names) => return lock::unlock_targets(&loaded.config, &names),
         Action::Doctor => return Ok(print_report(doctor::report(Ok(&loaded)))),
-        Action::Run(invocation) => invocation,
+        Action::Run(invocation) => *invocation,
     };
 
     if std::env::var_os(types::ACTIVE_ENV).is_some_and(|value| value == "1") {

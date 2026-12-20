@@ -3389,6 +3389,8 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::os::unix::fs::MetadataExt;
+
     use super::*;
 
     pub const RESOLVERS: [&str; 1] = ["/var/run/mDNSResponder"];
@@ -3621,5 +3623,324 @@ mod macos {
             error.lines().any(|line| line.starts_with("px: ")),
             "{error}"
         );
+    }
+
+    /// A setuid program, which Seatbelt does not start in a sandbox.
+    const PS: &str = "/bin/ps";
+    /// Run by `sh -c` with `PS` and a pid: what only a working `ps` prints,
+    /// then how it ended.
+    const PS_CHILD: &str = r#""$0" -o pid= -p "$1"; echo $?"#;
+
+    /// `PS`, once it is known to be what these tests take it for.
+    fn ps() -> &'static str {
+        let meta = fs::metadata(PS).unwrap();
+        let setuid_root = meta.is_file() && meta.uid() == 0 && meta.mode() & 0o4000 != 0;
+        assert!(setuid_root, "{PS}: {meta:?}");
+        PS
+    }
+
+    /// A name in `/tmp`, removed also if an assertion fails.
+    struct InTmp(PathBuf);
+
+    impl InTmp {
+        fn new(name: &str) -> Self {
+            let name = format!("px-test-{}-{name}", std::process::id());
+            Self(Path::new("/tmp").join(name))
+        }
+    }
+
+    impl Drop for InTmp {
+        fn drop(&mut self) {
+            // Fails if there is none.
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    /// Also said with `PX_VERBOSE=1`: it is not only the order of the rules
+    /// that keeps a denied program in.
+    #[test]
+    fn deny_executables_win_over_unsandboxed_executables() {
+        let pid = std::process::id().to_string();
+        let left_out = format!(
+            "px: [verbose] unsandboxed_executables: {PS} is left out, deny_executables denies it"
+        );
+        let mut supervisor = Supervisor::new(Mode::Seatbelt);
+        supervisor.plan.unsandboxed_executables = vec![ps().into()];
+        for denied in [false, true] {
+            if denied {
+                supervisor.plan.deny_executables = vec!["ps".into()];
+            }
+            let mut command = supervisor.command(Path::new(PS), &["-o", "pid=", "-p", &pid]);
+            command.env("PX_VERBOSE", "1");
+            let itself = run(&supervisor, command);
+            let child = supervisor.run("/bin/sh", &["-c", PS_CHILD, PS, &pid]);
+            let child_stdout = String::from_utf8_lossy(&child.stdout);
+            let mut said = String::from_utf8_lossy(&itself.stderr).into_owned();
+            let outcome = (
+                itself.status.code(),
+                String::from_utf8_lossy(&itself.stdout).trim().to_owned(),
+                child_stdout.split_whitespace().collect::<Vec<_>>(),
+                said.lines().any(|line| line == left_out),
+            );
+            let blocked = BLOCKED_EXIT.to_string();
+            let expected = match denied {
+                false => (Some(0), pid.clone(), vec![&*pid, "0"], false),
+                true => (Some(BLOCKED_EXIT), String::new(), vec![&*blocked], true),
+            };
+            said.push_str(&String::from_utf8_lossy(&child.stderr));
+            assert_eq!(outcome, expected, "denied: {denied}\n{said}");
+        }
+    }
+
+    /// The first directory on the way to `path` that is not root's. Those above
+    /// it are root's, and closed to others.
+    fn first_not_of_root(path: &Path) -> PathBuf {
+        let real = path.canonicalize().unwrap();
+        let mut dirs: Vec<_> = real.ancestors().collect();
+        dirs.reverse();
+        for dir in dirs {
+            let meta = fs::symlink_metadata(dir).unwrap();
+            if meta.uid() != 0 {
+                return dir.into();
+            }
+            assert_eq!(meta.mode() & 0o022, 0, "{}", dir.display());
+        }
+        panic!("{} is root's", path.display());
+    }
+
+    /// Whatever others could replace, or is not a program, ends the launch
+    /// before the target starts, also behind an entry that is fine. In `/tmp`
+    /// it is `/private/tmp` that others can write to; a program of the user's
+    /// is in a directory of the user's.
+    #[test]
+    fn an_unsandboxed_executable_that_is_not_safe_is_fatal() {
+        let mut supervisor = Supervisor::new(Mode::Seatbelt);
+        let target = supervisor.program("target");
+        let copy = supervisor.work_path("ps");
+        let copied = Command::new("cp").arg(ps()).arg(&copy).status();
+        assert!(copied.unwrap().success());
+        let link = InTmp::new("link-to-ps");
+        symlink(PS, &link.0).unwrap();
+        let missing = InTmp::new("missing");
+        let tmp = Path::new("/private/tmp");
+        let writable = "is writable by its group or by others";
+        let mut cases = vec![
+            (
+                copy.clone(),
+                Some(first_not_of_root(&copy)),
+                "is not owned by root",
+            ),
+            (link.0.clone(), Some(tmp.into()), writable),
+            (missing.0.clone(), Some(tmp.into()), writable),
+            // A share link put here by mistake is not shown, nor any part of it.
+            ("/tmp/px://user@host".into(), None, writable),
+            ("/bin".into(), None, "is not a regular file"),
+            // The entry itself is at fault, behind directories of root's.
+            ("/dev/null".into(), None, writable),
+        ];
+        // SAFETY: cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIPPED for /dev/fd/1: root owns px's stdout");
+        } else {
+            // px's stdout, a pipe of this process's.
+            cases.push(("/dev/fd/1".into(), None, "is not owned by root"));
+        }
+        for (entry, at, problem) in cases {
+            supervisor.plan.unsandboxed_executables = vec![PS.into(), entry.clone()];
+            let output = supervisor.run(&target, &[]);
+            let entry = entry.to_str().unwrap();
+            let shown = if entry.contains("://") {
+                "<share link>"
+            } else {
+                entry
+            };
+            let expected = match at {
+                Some(at) => format!(
+                    "px: unsandboxed_executables: {shown}: {} {problem}\n",
+                    at.display()
+                ),
+                None => format!("px: unsandboxed_executables: {shown} {problem}\n"),
+            };
+            assert_eq!(String::from_utf8_lossy(&output.stderr), expected);
+            assert_eq!(output.status.code(), Some(1), "{entry}: {output:?}");
+            assert_eq!(output.stdout, b"", "{entry}");
+            assert!(!supervisor.ran("target"), "{entry}: the target ran");
+        }
+    }
+
+    /// Nor may the launch go on when it cannot be told whether an entry exists:
+    /// nobody but root may look into `/private/var/audit`.
+    #[test]
+    fn an_unsandboxed_executable_that_cannot_be_looked_at_is_fatal() {
+        let closed = Path::new("/private/var/audit");
+        let meta = fs::symlink_metadata(closed).unwrap();
+        let of_root = meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o077 == 0;
+        assert!(of_root, "{}: {meta:?}", closed.display());
+        // SAFETY: cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIPPED: root may look everywhere");
+            return;
+        }
+        let entry = closed.join("px-no-such-program");
+        let mut supervisor = Supervisor::new(Mode::Seatbelt);
+        let target = supervisor.program("target");
+        supervisor.plan.unsandboxed_executables = vec![entry.clone()];
+        let output = supervisor.run(&target, &[]);
+        let expected = format!(
+            "px: unsandboxed_executables: cannot look at {}: Permission denied (os error 13)\n",
+            entry.display()
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stderr), expected);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(!supervisor.ran("target"), "the target ran");
+    }
+
+    #[test]
+    fn an_unsandboxed_executable_that_is_not_there_is_left_out() {
+        for (entry, shown) in [
+            ("/usr/bin/px-no-such-program", "/usr/bin/px-no-such-program"),
+            // Shown as a share link, which it may be by mistake.
+            ("/usr/bin/px://user@host", "<share link>"),
+        ] {
+            assert!(fs::symlink_metadata(entry).is_err(), "{entry} exists");
+            let left_out =
+                format!("px: [verbose] unsandboxed_executables: {shown} does not exist, left out");
+            let mut supervisor = Supervisor::new(Mode::Seatbelt);
+            let target = supervisor.program("target");
+            supervisor.plan.unsandboxed_executables = vec![entry.into()];
+            for verbose in [false, true] {
+                let _ = fs::remove_file(supervisor.work_path("target.ran"));
+                let mut command = supervisor.command(&target, &[]);
+                command.env_remove("PX_VERBOSE");
+                if verbose {
+                    command.env("PX_VERBOSE", "1");
+                }
+                let output = run(&supervisor, command);
+                assert!(output.status.success(), "{output:?}");
+                assert!(supervisor.ran("target"), "{output:?}");
+                let error = String::from_utf8_lossy(&output.stderr);
+                let said = error.lines().filter(|line| *line == left_out);
+                assert_eq!(said.count(), usize::from(verbose), "{output:?}");
+                assert!(!error.contains("user@host"), "{output:?}");
+                if !verbose {
+                    assert_eq!(error, "");
+                }
+            }
+        }
+    }
+
+    /// Programs of root's that others may run but not read. Whether such a
+    /// file is a lock stub need not be known: no shell could run a stub that
+    /// it cannot read either.
+    #[test]
+    fn an_unsandboxed_executable_may_be_unreadable() {
+        // SAFETY: cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIPPED: root may read every program");
+            return;
+        }
+        // Of these only `visudo -V` is run.
+        let programs = [
+            "/usr/sbin/visudo",
+            "/usr/bin/sudo",
+            "/usr/libexec/security_authtrampoline",
+        ];
+        for program in programs {
+            let meta = fs::metadata(program).unwrap();
+            assert!(meta.is_file() && meta.uid() == 0, "{program}: {meta:?}");
+            let error = fs::File::open(program).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{program}");
+        }
+        let mut supervisor = Supervisor::new(Mode::Seatbelt);
+        let marker = supervisor.work_path("target.ran");
+        let body = format!(
+            "/usr/sbin/visudo -V > /dev/null; echo $?; : > '{}'",
+            marker.display()
+        );
+        let target = supervisor.script("target", &body);
+        supervisor.plan.unsandboxed_executables = programs.map(PathBuf::from).to_vec();
+        for verbose in [false, true] {
+            let _ = fs::remove_file(&marker);
+            let mut command = supervisor.command(&target, &[]);
+            command.env_remove("PX_VERBOSE");
+            if verbose {
+                command.env("PX_VERBOSE", "1");
+            }
+            let output = run(&supervisor, command);
+            let error = String::from_utf8_lossy(&output.stderr);
+            let ran = supervisor.ran("target");
+            let outcome = (output.status.code(), &*output.stdout, ran);
+            assert_eq!(outcome, (Some(0), &b"0\n"[..], true), "{error}");
+            match verbose {
+                true => assert!(!error.contains("left out"), "{error}"),
+                false => assert_eq!(error, ""),
+            }
+        }
+    }
+
+    /// The price of `unsandboxed_executables`: a program listed there, and
+    /// what it starts, are not in the sandbox. Here a shell and its child write
+    /// into px's temp dir, which is read-only for the target.
+    #[test]
+    fn a_listed_program_and_what_it_starts_are_not_in_the_sandbox() {
+        let script = r#"echo changed > "$0/config.yaml"; /usr/bin/touch "$0/by-child""#;
+        for listed in [false, true] {
+            let mut supervisor = Supervisor::new(Mode::Seatbelt);
+            if listed {
+                supervisor.plan.unsandboxed_executables = vec!["/bin/sh".into()];
+            }
+            fs::write(supervisor.path("config.yaml"), "original").unwrap();
+            let dir = supervisor.dir.0.to_str().unwrap().to_owned();
+            let output = supervisor.run("/bin/sh", &["-c", script, &dir]);
+            let config = fs::read_to_string(supervisor.path("config.yaml")).unwrap();
+            let by_child = supervisor.path("by-child").exists();
+            let expected = if listed { "changed\n" } else { "original" };
+            let outcome = (output.status.success(), &*config, by_child);
+            assert_eq!(outcome, (listed, expected, listed), "{output:?}");
+        }
+    }
+
+    /// `/var/select/sh` leads to a shell through two links of root's. The rule
+    /// is for the file at the end, whichever name starts it.
+    #[test]
+    fn an_unsandboxed_executable_may_be_a_link_of_roots() {
+        let entry = Path::new("/var/select/sh");
+        for link in [Path::new("/var"), entry] {
+            let meta = fs::symlink_metadata(link).unwrap();
+            let of_root = meta.file_type().is_symlink() && meta.uid() == 0;
+            assert!(of_root, "{}: {meta:?}", link.display());
+        }
+        let real = entry.canonicalize().unwrap();
+        let mut supervisor = Supervisor::new(Mode::Seatbelt);
+        supervisor.plan.unsandboxed_executables = vec![entry.into()];
+        let dir = supervisor.dir.0.to_str().unwrap().to_owned();
+        for program in [entry, &*real] {
+            fs::write(supervisor.path("config.yaml"), "original").unwrap();
+            let script = r#"echo changed > "$0/config.yaml""#;
+            let output = supervisor.run(program, &["-c", script, &dir]);
+            assert!(output.status.success(), "{}: {output:?}", program.display());
+            let config = fs::read_to_string(supervisor.path("config.yaml")).unwrap();
+            assert_eq!(config, "changed\n", "{}", program.display());
+        }
+    }
+
+    /// The rule names the file as realpath(3) spells it, so on a volume that
+    /// ignores case any spelling of the entry does.
+    #[test]
+    fn an_unsandboxed_executable_may_be_spelt_in_another_case() {
+        let entry = "/BIN/PS";
+        if fs::metadata(entry).is_err() {
+            eprintln!("SKIPPED: this volume tells {entry} from {PS}");
+            return;
+        }
+        let pid = std::process::id().to_string();
+        let mut supervisor = Supervisor::new(Mode::Seatbelt);
+        supervisor.plan.unsandboxed_executables = vec![entry.into()];
+        for program in [ps(), entry] {
+            let output = supervisor.run(program, &["-o", "pid=", "-p", &pid]);
+            let printed = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(printed.trim(), pid, "{program}: {output:?}");
+            assert!(output.status.success(), "{program}: {output:?}");
+        }
     }
 }

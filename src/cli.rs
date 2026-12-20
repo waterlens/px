@@ -181,7 +181,7 @@ fn unknown_target(name: &OsStr, config: &Config) -> anyhow::Error {
 
 fn run_target(name: &str, target: &Target, args: Vec<OsString>) -> Action {
     let bin = target.bin.as_os_str();
-    Action::Run(Invocation {
+    Action::Run(Box::new(Invocation {
         program: bin.into(),
         argv0: bin.into(),
         args: target
@@ -197,8 +197,9 @@ fn run_target(name: &str, target: &Target, args: Vec<OsString>) -> Action {
         target_node: target.node.clone(),
         allow_tailscale: target.allow_tailscale,
         allow_ssh: target.allow_ssh,
+        unsandboxed_executables: target.unsandboxed_executables.clone(),
         ..Invocation::default()
-    })
+    }))
 }
 
 fn usage(problem: &str) -> anyhow::Error {
@@ -281,7 +282,7 @@ fn explicit(options: &Options, command: &[OsString]) -> Result<Action> {
         },
         None => None,
     };
-    Ok(Action::Run(Invocation {
+    Ok(Action::Run(Box::new(Invocation {
         program: command[0].clone(),
         argv0: command[0].clone(),
         args: command[1..].to_vec(),
@@ -290,7 +291,7 @@ fn explicit(options: &Options, command: &[OsString]) -> Result<Action> {
         scheme,
         port,
         ..Invocation::default()
-    }))
+    })))
 }
 
 /// Find the executable of `invocation`. A name with a `/` is used as is, any
@@ -345,6 +346,7 @@ mod tests {
         toml::from_str(
             r#"
             target_env_vars = ["PX_TARGET", "SECOND"]
+            unsandboxed_executables = ["/bin/ps"]
             [targets.tool]
             bin = "/opt/tool-real"
             node = "n"
@@ -352,8 +354,10 @@ mod tests {
             env = { A = "1" }
             allow_tailscale = false
             allow_ssh = true
+            unsandboxed_executables = ["/usr/bin/top"]
             [targets."python3.12"]
             bin = "/opt/python"
+            unsandboxed_executables = []
             [targets.python3]
             bin = "/opt/other"
             "#,
@@ -375,7 +379,7 @@ mod tests {
 
     fn run(argv0: &str, args: &[OsString], env: &[(&str, &str)]) -> Invocation {
         match route_with(argv0, args, env).unwrap() {
-            Action::Run(invocation) => invocation,
+            Action::Run(invocation) => *invocation,
             other => panic!("expected a program to run, not {other:?}"),
         }
     }
@@ -445,6 +449,7 @@ mod tests {
                     target_node: Some("n".into()),
                     allow_tailscale: Some(false),
                     allow_ssh: Some(true),
+                    unsandboxed_executables: Some(vec!["/usr/bin/top".into()]),
                     ..Invocation::default()
                 }
             );
@@ -452,6 +457,10 @@ mod tests {
         // Not set, so the global values apply.
         let other = run("python3", &[], &[]);
         assert_eq!((other.allow_tailscale, other.allow_ssh), (None, None));
+        assert_eq!(other.unsandboxed_executables, None);
+        // Set to empty, which is not the same.
+        let empty = run("python3.12", &[], &[]).unsandboxed_executables;
+        assert_eq!(empty, Some(vec![]));
     }
 
     #[test]
@@ -485,6 +494,8 @@ mod tests {
             assert_eq!(invocation.program, "/opt/tool-real");
             assert_eq!(invocation.args, with_prepended(&args));
             assert_eq!((invocation.node, invocation.url), (None, None));
+            let list = invocation.unsandboxed_executables;
+            assert_eq!(list, Some(vec!["/usr/bin/top".into()]));
             assert!(invocation.is_target);
         }
     }
@@ -531,6 +542,12 @@ mod tests {
             }
         );
         assert_eq!(run("px", &os(&["--", "--help"]), &[]).program, "--help");
+        // The config's list applies, even to a command named like a target.
+        let named = run("px", &os(&["--", "tool"]), &[]);
+        assert_eq!(
+            (named.is_target, named.unsandboxed_executables),
+            (false, None)
+        );
     }
 
     #[test]

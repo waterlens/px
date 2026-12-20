@@ -7,6 +7,8 @@ pub mod linux;
 // The rule generation is also compiled (and tested) on other platforms.
 #[cfg(any(target_os = "macos", test))]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod unsandboxed;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -72,9 +74,11 @@ pub fn enter(args: &[OsString]) -> Result<Infallible> {
     #[cfg(target_os = "linux")]
     let (env, ssh_config) = linux::isolate(&plan, dir, &denied, env)?;
     #[cfg(target_os = "macos")]
+    let unsandboxed = unsandboxed::resolve(&plan.unsandboxed_executables)?;
+    #[cfg(target_os = "macos")]
     let (env, ssh_config) = redirect_ssh(&plan, dir, env)?;
     #[cfg(target_os = "macos")]
-    macos::isolate(plan.port, dir, &denied)?;
+    macos::isolate(plan.port, dir, &denied, &unsandboxed)?;
 
     let ssh_args = ssh_config.map_or_else(Vec::new, |config| ssh::args_for(program, &config));
     let error = Command::new(program)

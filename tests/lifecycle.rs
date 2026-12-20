@@ -889,6 +889,82 @@ fn the_switches_of_a_target_win() {
     }
 }
 
+/// Every entry, at the top level and in a target, must be an absolute path
+/// other than `/`, without `..`. Both platforms check that when the config is
+/// loaded, before anything starts, and never show a share link.
+#[test]
+fn a_malformed_unsandboxed_executable_is_refused_with_the_config() {
+    for (entry, problem) in [
+        ("ps", r#""ps" is not an absolute path"#),
+        ("/", r#""/" is the root directory"#),
+        (
+            "/usr/bin/../bin/ps",
+            r#""/usr/bin/../bin/ps" contains `..`"#,
+        ),
+        (LINK, r#""<share link>" is not an absolute path"#),
+    ] {
+        let list = format!("unsandboxed_executables = [\"/usr/bin/true\", {entry:?}]");
+        for (global, own, place) in [(&*list, "", ""), ("", &*list, r#" (target "tool")"#)] {
+            let config = format!(
+                "default_node = \"test\"\n{global}\n[targets.tool]\nbin = \"touch\"\n{own}\n"
+            );
+            let fixture = Fixture::with_config("", &config);
+            let reason = format!("unsandboxed_executables: {problem}{place}\n");
+            assert_refused(&fixture, &[], &reason);
+            let proof = fixture.dir.join("started");
+            let done = fixture.run_target("tool", &[proof.to_str().unwrap()]);
+            assert_eq!(done.status.code(), Some(1), "{done:?}");
+            assert_eq!(done.stdout, "", "{done:?}");
+            let invalid = format!(
+                "px: invalid config {}: ",
+                fixture.dir.join("config.toml").display()
+            );
+            assert_eq!(done.stderr, format!("{invalid}{reason}"));
+            assert!(!proof.exists(), "the target was started");
+            assert_eq!(fixture.record("pid"), None, "mihomo was started");
+        }
+    }
+}
+
+/// Linux checks no more than the form of `unsandboxed_executables`: what macOS
+/// refuses to start with changes nothing here, and px says nothing about it.
+#[cfg(target_os = "linux")]
+#[test]
+fn unsandboxed_executables_are_ignored_on_linux() {
+    let missing = format!("/tmp/px-no-such-program-{}", std::process::id());
+    both_modes("", |fixture| {
+        let writable = fixture.script("px-writable-program", "exit 0");
+        let writable = writable.to_str().unwrap();
+        let list = format!("[{writable:?}, {missing:?}, \"/bin\"]");
+        // Before the first table.
+        let path = fixture.dir.join("config.toml");
+        let config = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("unsandboxed_executables = {list}\n{config}")).unwrap();
+        let tool =
+            format!("bin = \"echo\"\nprepend_args = [\"ran\"]\nunsandboxed_executables = {list}");
+        fixture.add_target("tool", &tool);
+        for verbose in [false, true] {
+            for mut command in [
+                fixture.command(&["--", "echo", "ran"]),
+                fixture.target("tool", &[]),
+            ] {
+                if verbose {
+                    command.env("PX_VERBOSE", "1");
+                }
+                let done = Running::new(&mut command).finish();
+                let outcome = (done.status.code(), &*done.stdout);
+                assert_eq!(outcome, (Some(0), "ran\n"), "{done:?}");
+                for unwanted in ["unsandboxed", writable, &*missing] {
+                    assert!(!done.stderr.contains(unwanted), "{done:?}");
+                }
+                if !verbose {
+                    assert_eq!(done.stderr, "", "{done:?}");
+                }
+            }
+        }
+    });
+}
+
 /// The sandbox of macOS blocks paths without them.
 #[cfg(target_os = "macos")]
 fn namespaces_available() -> bool {
@@ -1104,6 +1180,120 @@ fn px_refuses_to_run_in_a_sandbox() {
     assert_eq!(fixture.record("pid"), None, "mihomo was started");
     assert!(!proof.exists(), "the target was started");
     fixture.assert_clean();
+}
+
+/// A setuid program, which Seatbelt does not start in a sandbox.
+#[cfg(target_os = "macos")]
+const PS: &str = "/bin/ps";
+/// Run by `sh -c` with a pid: what only a working `ps` prints, then how it ended.
+#[cfg(target_os = "macos")]
+const PS_CHILD: &str = r#"/bin/ps -o pid= -p "$1"; echo $?"#;
+
+/// `PS`, once it is known to be what these tests take it for.
+#[cfg(target_os = "macos")]
+fn ps() -> &'static str {
+    let meta = fs::metadata(PS).unwrap();
+    let setuid_root = meta.is_file() && meta.uid() == 0 && meta.mode() & 0o4000 != 0;
+    assert!(setuid_root, "{PS}: {meta:?}");
+    PS
+}
+
+/// `done` is `ps` asked for this test's pid, by px itself or (`child`) by
+/// `sh -c PS_CHILD`, started `via` px or a target. It `works`, or it fails as
+/// Seatbelt makes it fail.
+#[cfg(target_os = "macos")]
+fn assert_ps(done: &Finished, via: &str, child: bool, works: bool) {
+    let pid = std::process::id();
+    let expected = match (child, works) {
+        (false, true) => (Some(0), format!("{pid}\n")),
+        (true, true) => (Some(0), format!("{pid}\n0\n")),
+        (false, false) => (Some(126), String::new()),
+        (true, false) => (Some(0), "126\n".into()),
+    };
+    // `ps` pads the pid.
+    let outcome = (done.status.code(), done.stdout.replace(' ', ""));
+    assert_eq!(outcome, expected, "{via}, child: {child}: {done:?}");
+    let error = &done.stderr;
+    let said = match (child, works) {
+        (_, true) => error.is_empty(),
+        (false, false) => {
+            *error == format!("px: cannot execute {PS}: Operation not permitted (os error 1)\n")
+        }
+        // In the words of whichever shell `sh` is.
+        (true, false) => error.contains(PS) && error.to_lowercase().contains("not permitted"),
+    };
+    assert!(said, "{via}, child: {child}: {done:?}");
+}
+
+/// `px -- ps ...` and `px -- sh -c PS_CHILD`.
+#[cfg(target_os = "macos")]
+fn assert_ps_after_dashes(fixture: &Fixture, works: bool) {
+    let pid = std::process::id().to_string();
+    let done = fixture.run(&["--", ps(), "-o", "pid=", "-p", &pid]);
+    assert_ps(&done, "px --", false, works);
+    let done = fixture.run(&["--", "/bin/sh", "-c", PS_CHILD, "sh", &pid]);
+    assert_ps(&done, "px --", true, works);
+}
+
+/// What `unsandboxed_executables` is for.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_setuid_program_does_not_start_in_the_sandbox() {
+    let fixture = Fixture::with_config("", "default_node = \"test\"\n");
+    assert_ps_after_dashes(&fixture, false);
+    fixture.assert_clean();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unsandboxed_setuid_program_starts_as_the_target_and_as_a_child() {
+    let config = format!("default_node = \"test\"\nunsandboxed_executables = [\"{PS}\"]\n");
+    let fixture = Fixture::with_config("", &config);
+    assert_ps_after_dashes(&fixture, true);
+    fixture.assert_clean();
+}
+
+/// A target's list replaces the global one, even when empty; `px -- <command>`
+/// uses the global one.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_unsandboxed_executables_of_a_target_replace_the_global_ones() {
+    let pid = std::process::id().to_string();
+    let listed = format!("[\"{}\"]", ps());
+    for own in [true, false] {
+        let (global, of_target) = match own {
+            true => ("[]", &*listed),
+            false => (&*listed, "[]"),
+        };
+        let config = format!(
+            "default_node = \"test\"\nunsandboxed_executables = {global}\n\
+             [targets.ps-itself]\nbin = '{PS}'\nprepend_args = ['-o', 'pid=', '-p']\n\
+             unsandboxed_executables = {of_target}\n\
+             [targets.ps-child]\nbin = '/bin/sh'\nprepend_args = ['-c', '{PS_CHILD}', 'sh']\n\
+             unsandboxed_executables = {of_target}\n"
+        );
+        let fixture = Fixture::with_config("", &config);
+        let done = fixture.run_target("ps-itself", &[&pid]);
+        assert_ps(&done, "ps-itself", false, own);
+        let done = fixture.run_target("ps-child", &[&pid]);
+        assert_ps(&done, "ps-child", true, own);
+        assert_ps_after_dashes(&fixture, !own);
+        fixture.assert_clean();
+    }
+}
+
+/// The sandbox refuses an entry that others could put a program at, even one
+/// that is not there yet, and px ends as it does when anything fails to start.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unsandboxed_executable_that_is_not_safe_stops_px() {
+    let missing = format!("/tmp/px-no-such-program-{}", std::process::id());
+    let config = format!("default_node = \"test\"\nunsandboxed_executables = [{missing:?}]\n");
+    let fixture = Fixture::with_config("", &config);
+    let reason = format!(
+        "px: unsandboxed_executables: {missing}: /private/tmp is writable by its group or by others\n"
+    );
+    assert_refused(&fixture, &[], &reason);
 }
 
 /// With `lock = true`, the first run locks the binary and subsequent runs touch

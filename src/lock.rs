@@ -648,6 +648,11 @@ pub fn locked_pair(real: &Path) -> Option<(PathBuf, PathBuf)> {
     locked.then_some((names.orig, names.real))
 }
 
+/// Whether `path` is a regular file that begins like a lock stub.
+pub fn is_stub(path: &Path) -> std::io::Result<bool> {
+    stub::is_stub(path)
+}
+
 #[cfg(test)]
 mod testing {
     use std::io::Write;

@@ -48,6 +48,7 @@ impl Default for Config {
             allow_ssh: true,
             deny_executables: Vec::new(),
             mask_paths: Vec::new(),
+            unsandboxed_executables: Vec::new(),
             env: EnvPolicy::default(),
             nodes: Default::default(),
             targets: Default::default(),
@@ -191,14 +192,23 @@ fn parse(text: &str) -> std::result::Result<Config, String> {
         }
     })?;
     for path in &config.mask_paths {
-        check_mask_path(path)?;
+        check_path("mask_paths", path)?;
+    }
+    for path in &config.unsandboxed_executables {
+        check_path("unsandboxed_executables", path)?;
+    }
+    for (name, target) in &config.targets {
+        for path in target.unsandboxed_executables.iter().flatten() {
+            check_path("unsandboxed_executables", path)
+                .map_err(|problem| format!("{problem} (target {:?})", hide_link(name)))?;
+        }
     }
     Ok(config)
 }
 
 /// Paths that do not exist are skipped later, so a malformed one would go
-/// unnoticed, and masking `/` would hide everything.
-fn check_mask_path(path: &Path) -> std::result::Result<(), String> {
+/// unnoticed, and masking `/` would hide everything. `key` names the list.
+fn check_path(key: &str, path: &Path) -> std::result::Result<(), String> {
     let text = path.to_string_lossy();
     let has = |wanted: fn(&Component) -> bool| path.components().any(|part| wanted(&part));
     let problem = if text.contains(char::is_control) {
@@ -212,7 +222,7 @@ fn check_mask_path(path: &Path) -> std::result::Result<(), String> {
     } else {
         return Ok(());
     };
-    Err(format!("mask_paths: {:?} {problem}", hide_link(&text)))
+    Err(format!("{key}: {:?} {problem}", hide_link(&text)))
 }
 
 #[cfg(test)]
@@ -238,6 +248,9 @@ mod tests {
         // install.sh copies this as the initial config, so `lock` must default to false.
         assert_eq!((target.shadow, target.lock), (true, false));
         assert!(!config.deny_executables.is_empty());
+        // For the same reason, nothing may run outside the sandbox.
+        assert!(config.unsandboxed_executables.is_empty());
+        assert_eq!(target.unsandboxed_executables, None);
     }
 
     /// The example spells out the documented defaults, so it doubles as their
@@ -258,6 +271,11 @@ mod tests {
         assert_eq!(default.env.unset_prefixes, example.env.unset_prefixes);
         assert!(default.deny_executables.is_empty());
         assert!(default.mask_paths.is_empty());
+        assert!(Config::default().unsandboxed_executables.is_empty());
+        assert_eq!(
+            default.unsandboxed_executables,
+            example.unsandboxed_executables
+        );
         assert!(default.env.set.is_empty());
         assert!(default.env.timezone.is_none() && default.env.locale.is_none());
         assert!(default.default_node.is_none() && default.mihomo_template.is_none());
@@ -266,6 +284,7 @@ mod tests {
         let bare = parse("[targets.t]\nbin = \"x\"\n").unwrap();
         let bare = &bare.targets["t"];
         assert_eq!((bare.shadow, bare.lock), (mytool.shadow, mytool.lock));
+        assert_eq!(bare.unsandboxed_executables, mytool.unsandboxed_executables);
     }
 
     #[test]
@@ -389,6 +408,94 @@ mod tests {
             assert!(error.contains(reason), "{error}");
             assert!(!error.contains(char::is_control), "{error:?}");
             assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    /// The target's list replaces the global one when set, even to `[]`.
+    #[test]
+    fn unsandboxed_executables_are_global_and_per_target() {
+        // They need not exist, on any platform.
+        let paths = ["/bin/ps", "/nonexistent/a b", "/a/..b/", "/套接字"];
+        let config = parse(&format!(
+            "unsandboxed_executables = {paths:?}\n\
+             [targets.own]\nbin = \"a\"\nunsandboxed_executables = [\"/usr/bin/top\"]\n\
+             [targets.none]\nbin = \"b\"\nunsandboxed_executables = []\n\
+             [targets.unset]\nbin = \"c\"\n"
+        ))
+        .unwrap();
+        assert_eq!(config.unsandboxed_executables, paths.map(PathBuf::from));
+        let list = |name: &str| config.targets[name].unsandboxed_executables.clone();
+        assert_eq!(list("own"), Some(vec![PathBuf::from("/usr/bin/top")]));
+        assert_eq!(list("none"), Some(vec![]));
+        assert_eq!(list("unset"), None);
+        for wrong in [
+            "unsandboxed_executables = \"/bin/ps\"",
+            "unsandboxed_executables = [1]",
+            "unsandboxed_executables = [[\"/bin/ps\"]]",
+            "unsandboxed_executables = true",
+        ] {
+            assert!(parse(wrong).is_err(), "{wrong}");
+            let target = format!("[targets.t]\nbin = \"a\"\n{wrong}");
+            assert!(parse(&target).is_err(), "{target}");
+        }
+        for typo in [
+            "unsandboxed_executable = [\"/bin/ps\"]",
+            "[targets.t]\nbin = \"a\"\nunsandboxed_executable = []",
+        ] {
+            let error = parse(typo).unwrap_err();
+            assert!(
+                error.contains("unknown field `unsandboxed_executable`"),
+                "{error}"
+            );
+        }
+    }
+
+    /// Same check and same words as `mask_paths`, with the target named when
+    /// the entry is a target's.
+    #[test]
+    fn unsandboxed_executables_are_checked_like_mask_paths() {
+        let link = r#""<share link>""#;
+        let relative = "is not an absolute path";
+        let root = "is the root directory";
+        let dots = "contains `..`";
+        let control = "contains a control character";
+        for (bad, shown, problem) in [
+            ("", r#""""#, relative),
+            ("ps", r#""ps""#, relative),
+            ("bin/ps", r#""bin/ps""#, relative),
+            ("~/bin/ps", r#""~/bin/ps""#, relative),
+            ("vless://uuid@host:443", link, relative),
+            ("/", r#""/""#, root),
+            ("//", r#""//""#, root),
+            ("/bin/..", r#""/bin/..""#, dots),
+            ("/usr/../bin/ps", r#""/usr/../bin/ps""#, dots),
+            ("/opt/../vless://uuid@host:443", link, dots),
+            (r"/bin/p\ns", r#""/bin/p\ns""#, control),
+            (r"/bin/ps\u0000", r#""/bin/ps\0""#, control),
+            (r"/bin/ps\u007f", r#""/bin/ps\u{7f}""#, control),
+            (r"/vless://uuid@host:443\t", link, control),
+        ] {
+            let list = format!("[\"/bin/ps\", \"{bad}\"]");
+            let expected = format!("unsandboxed_executables: {shown} {problem}");
+            let global = parse(&format!("unsandboxed_executables = {list}"));
+            assert_eq!(global.unwrap_err(), expected);
+            let target = parse(&format!(
+                "[targets.ok]\nbin = \"a\"\n\
+                 [targets.t]\nbin = \"b\"\nunsandboxed_executables = {list}"
+            ));
+            assert_eq!(target.unwrap_err(), format!("{expected} (target \"t\")"));
+            let mask = parse(&format!("mask_paths = {list}"));
+            assert_eq!(mask.unwrap_err(), format!("mask_paths: {shown} {problem}"));
+        }
+        // The target's name is the user's too.
+        for (name, shown) in [
+            ("vless://uuid@host:443", r#""<share link>""#),
+            (r"a\u001b[31m", r#""a\u{1b}[31m""#),
+        ] {
+            let text =
+                format!("[targets.\"{name}\"]\nbin = \"a\"\nunsandboxed_executables = [\"ps\"]");
+            let expected = format!("unsandboxed_executables: \"ps\" {relative} (target {shown})");
+            assert_eq!(parse(&text).unwrap_err(), expected);
         }
     }
 

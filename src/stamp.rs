@@ -228,7 +228,9 @@ fn set_modified(file: &Path, stamp: Stamp) -> io::Result<()> {
             tv_nsec: libc::UTIME_OMIT,
         },
         libc::timespec {
-            tv_sec: stamp.secs as libc::time_t,
+            // Inferred: libc deprecates the name `time_t` on musl. It is `i64`
+            // on every target px is built for.
+            tv_sec: stamp.secs as _,
             tv_nsec: stamp.nanos as libc::c_long,
         },
     ];

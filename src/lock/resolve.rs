@@ -25,7 +25,8 @@ const NOT_MANAGERS: [&str; 2] = ["/bin/sh", "/usr/bin/env"];
 pub struct Resolver<'a> {
     /// `PATH` used for bare command lookup and passed (cleaned) to version managers.
     pub path: &'a OsStr,
-    /// Total time budget for all `<manager> which <name>` probes in one resolution.
+    /// Total time budget for all `<manager> which <name>` probes in one
+    /// resolution, or in several that share it ([`Resolver::resolve_within`]).
     pub limit: Duration,
 }
 
@@ -37,6 +38,10 @@ pub struct Resolved {
     pub id: Id,
     /// Command of the version manager stopped when the time ran out, if any.
     pub stopped: Option<String>,
+    /// Whether `real` is a file several commands share (a version manager's
+    /// shim, a multi-call binary) and no single program was found behind it;
+    /// `status` is `Skipped` with the reason.
+    pub shared: bool,
 }
 
 /// Why an executable is shared across multiple commands.
@@ -63,7 +68,8 @@ impl std::fmt::Display for Sharing {
     }
 }
 
-/// Probe time left for one resolution, and the first probe stopped for lack of it.
+/// Probe time left for one resolution (of a budget it may share with others),
+/// and the first probe of this resolution stopped for lack of it.
 struct Budget {
     left: Duration,
     stopped: Option<String>,
@@ -83,27 +89,41 @@ impl Resolver<'_> {
 
     /// Follow symlinks and version-manager shims from `entry` to the target file.
     pub fn resolve(&self, entry: &Path) -> Result<Resolved, String> {
+        let mut left = self.limit;
+        self.resolve_within(entry, &mut left)
+    }
+
+    /// [`Self::resolve`] within `left`, what remains of a time for version
+    /// managers that several resolutions share; what its probes use is taken
+    /// off it, so that the resolutions do not each wait the whole `limit`.
+    pub fn resolve_within(&self, entry: &Path, left: &mut Duration) -> Result<Resolved, String> {
         let (mut real, mut meta) = program(entry)?;
         let mut entry = entry.to_owned();
         let mut budget = Budget {
-            left: self.limit,
+            left: *left,
             stopped: None,
         };
-        let mut hops = 0;
+        let (mut hops, mut shared) = (0, false);
         let status = loop {
             match self.step(&entry, &real, &meta, hops, &mut budget) {
                 Step::Done(status) => break status,
+                Step::Shared(reason) => {
+                    shared = true;
+                    break Status::Skipped(reason);
+                }
                 Step::Next(next, next_real, next_meta) => {
                     (entry, real, meta) = (next, next_real, next_meta);
                 }
             }
             hops += 1;
         };
+        *left = budget.left;
         Ok(Resolved {
             id: id(&meta),
             real,
             status,
             stopped: budget.stopped,
+            shared,
         })
     }
 
@@ -138,7 +158,7 @@ impl Resolver<'_> {
         };
         let shared = format!("shared by several commands ({first})");
         if hops >= HOPS {
-            return skipped(format!(
+            return Step::Shared(format!(
                 "{shared}; more than {HOPS} version managers in a row"
             ));
         }
@@ -150,8 +170,8 @@ impl Resolver<'_> {
         let managers = managers(entry, real, meta, script.as_deref(), program);
         match self.behind(entry, managers, meta, budget) {
             Ok((next, next_real, next_meta)) => Step::Next(next, next_real, next_meta),
-            Err(Some(why)) => skipped(format!("{shared}; {why}")),
-            Err(None) => skipped(format!(
+            Err(Some(why)) => Step::Shared(format!("{shared}; {why}")),
+            Err(None) => Step::Shared(format!(
                 "{shared} and no single program was found behind it"
             )),
         }
@@ -226,6 +246,9 @@ impl Resolver<'_> {
 
 enum Step {
     Done(Status),
+    /// `Skipped` for this reason: the file is shared by several commands and
+    /// no single program was found behind it.
+    Shared(String),
     Next(PathBuf, PathBuf, Metadata),
 }
 
@@ -829,6 +852,36 @@ mod tests {
     }
 
     #[test]
+    fn only_a_file_with_no_single_program_behind_it_is_shared() {
+        let tree = Tree::new();
+        tree.dir("bin");
+        let path = std::env::join_paths([tree.at("bin")]).unwrap();
+        let resolver = Resolver {
+            path: &path,
+            limit: Duration::from_secs(5),
+        };
+        // Whether shared, and whether skipped.
+        let shared = |entry: &Path| {
+            let resolved = resolver.resolve(entry).unwrap();
+            let skipped = matches!(resolved.status, Status::Skipped(_));
+            (resolved.shared, skipped)
+        };
+        let real = tree.dir("versions/1.0/bin").join("tool");
+        write_file(&real, "binary");
+        let manager = tree.manager("mgr/mgr", &real.display().to_string(), 0);
+        tree.shims("shims", &["tool", "other"], &manager);
+        assert_eq!(shared(&tree.at("shims/tool")), (false, false));
+        // Without an answer, the shim is where it ends.
+        let silent = tree.manager("silent/mgr", "", 1);
+        tree.shims("silent/shims", &["tool", "other"], &silent);
+        assert_eq!(shared(&tree.at("silent/shims/tool")), (true, true));
+        // A program left alone for another reason is no shared file.
+        let bundled = tree.dir("Tool.app/Contents/MacOS").join("tool");
+        write_file(&bundled, "binary");
+        assert_eq!(shared(&bundled), (false, true));
+    }
+
+    #[test]
     fn a_manager_that_does_not_answer_well_is_no_way_through() {
         let tree = Tree::new();
         tree.dir("bin");
@@ -876,6 +929,7 @@ mod tests {
              answer within 200ms and was stopped"
         );
         assert_eq!(resolved.status, Status::Skipped(reason));
+        assert!(resolved.shared);
     }
 
     #[test]

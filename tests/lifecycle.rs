@@ -17,6 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use common::stamps::{
+    OLD, TICK, assert_left_alone, copy_px, days_ahead, modified, set_mtime, stamp, times,
+};
 use px::lock::locked_pair;
 
 const LINK: &str = "vless://secret-user@node.example.com:443?sni=front.example.com#tag";
@@ -29,6 +32,9 @@ const PATIENCE: Duration = Duration::from_secs(40);
 /// `HOME` and `XDG_DATA_HOME` point in there too.
 struct Fixture {
     dir: PathBuf,
+    /// What `command` and `target` run: the px cargo built, or the test's own
+    /// copy of it (`with_own_px`).
+    px: PathBuf,
 }
 
 impl Fixture {
@@ -58,11 +64,21 @@ impl Fixture {
         }
         let config = format!("{config}\n[nodes]\ntest = \"{LINK}\"\n");
         fs::write(dir.join("config.toml"), config).unwrap();
-        let fixture = Self { dir };
+        let px = env!("CARGO_BIN_EXE_px").into();
+        let fixture = Self { dir, px };
         fixture.helper("mihomo", behaviour);
         fixture.helper("fetch", "");
         fixture.helper("count-interrupts", "");
         fixture
+    }
+
+    /// Run a copy of px at `bin/px`, first in `PATH`, with the mtime `OLD`,
+    /// so that the test may watch px's own file times.
+    fn with_own_px(mut self) -> Self {
+        let px = self.dir.join("bin/px");
+        copy_px(&px);
+        self.px = px;
+        self
     }
 
     /// A command that runs `helper` below in this test binary.
@@ -132,7 +148,7 @@ impl Fixture {
     fn target(&self, name: &str, args: &[&str]) -> Command {
         let link = self.dir.join("bin").join(name);
         if fs::symlink_metadata(&link).is_err() {
-            std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_px"), &link).unwrap();
+            std::os::unix::fs::symlink(&self.px, &link).unwrap();
         }
         self.command_as(&link, args)
     }
@@ -142,7 +158,7 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        self.command_as(Path::new(env!("CARGO_BIN_EXE_px")), args)
+        self.command_as(&self.px, args)
     }
 
     /// `px` is the binary or a symlink to it; `HOME` and `XDG_DATA_HOME` stay
@@ -1732,38 +1748,49 @@ fn a_start_locks_the_program_behind_the_shim_of_a_version_manager() {
 }
 
 /// If a version manager hangs, `px` kills its process group after the timeout,
-/// warns on stderr, and still runs the target.
+/// warns on stderr, and still runs the target. A start asks the manager once,
+/// with `lock = true` and with `lock = false` alike.
 #[test]
 fn a_start_goes_on_without_a_manager_that_does_not_answer() {
-    // Test one mode only because the timeout takes 5s.
-    let fixture = Fixture::new(false, "");
-    let real = fixture.program("tool", "v1");
-    let late = fixture.dir.join("record/late");
-    let hang = format!("(sleep 6; : > '{}') & exec sleep 60", late.display());
-    let shim = fixture.shims(&real, &hang);
-    fixture.add_target("tool", &format!("bin = '{}'\nlock = true", shim.display()));
+    // Host mode only, and both at once, because the timeout takes 5s.
+    let fixtures = [true, false].map(|lock| {
+        let fixture = Fixture::new(false, "");
+        let real = fixture.program("tool", "v1");
+        let late = fixture.dir.join("record/late");
+        let hang = format!("(sleep 6; : > '{}') & exec sleep 60", late.display());
+        let shim = fixture.shims(&real, &hang);
+        let table = format!("bin = '{}'\nlock = {lock}", shim.display());
+        fixture.add_target("tool", &table);
+        (lock, fixture, real)
+    });
     let start = Instant::now();
-    let done = fixture.run_target("tool", &["x"]);
-    let took = start.elapsed();
-    // A second 5 s budget would exceed this; fresh scripts start slowly on macOS.
-    let limit = Duration::from_secs(5)..Duration::from_secs(9);
-    assert!(limit.contains(&took), "{took:?}: {done:?}");
+    let running = fixtures
+        .each_ref()
+        .map(|(_, fixture, _)| Running::new(&mut fixture.target("tool", &["x"])));
+    for ((lock, fixture, real), running) in fixtures.iter().zip(running) {
+        let done = running.finish();
+        let took = start.elapsed();
+        // A second 5 s budget would exceed this; fresh scripts start slowly on macOS.
+        let limit = Duration::from_secs(5)..Duration::from_secs(9);
+        assert!(limit.contains(&took), "lock = {lock}, {took:?}: {done:?}");
+        let warning = format!(
+            "px: warning: `{} which tool` did not answer within 5s and was stopped\n",
+            fixture.dir.join("mgr/mgr").display()
+        );
+        let expected = format!("v1|{}|x|\n", real.display());
+        let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+        let wanted = (Some(3), &*expected, &*warning);
+        assert_eq!(outcome, wanted, "lock = {lock}: {done:?}");
+        assert_eq!(locked_pair(real), None, "lock = {lock}");
+        let asked = fixture.record("asked").unwrap();
+        assert_eq!(asked, "which tool\nexec tool x\n", "lock = {lock}");
+    }
     thread::sleep(Duration::from_secs(8).saturating_sub(start.elapsed()));
-    assert_eq!(fixture.record("late"), None, "the manager's child lived on");
-    let warning = format!(
-        "px: warning: `{} which tool` did not answer within 5s and was stopped; \
-         with `lock = false` for `tool`, a start does not ask it\n",
-        fixture.dir.join("mgr/mgr").display()
-    );
-    let expected = format!("v1|{}|x|\n", real.display());
-    let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
-    assert_eq!(outcome, (Some(3), &*expected, &*warning), "{done:?}");
-    assert_eq!(locked_pair(&real), None);
-    assert_eq!(
-        fixture.record("asked").unwrap(),
-        "which tool\nexec tool x\n"
-    );
-    fixture.assert_clean();
+    for (lock, fixture, _) in &fixtures {
+        let late = fixture.record("late");
+        assert_eq!(late, None, "lock = {lock}: the manager's child lived on");
+        fixture.assert_clean();
+    }
 }
 
 /// If the stub at `real` was deleted (e.g. on package removal) while `.px-orig`
@@ -2000,6 +2027,150 @@ fn two_targets_of_one_file_are_unlocked_by_either_name() {
     fixture.assert_clean();
 }
 
+// --------------------------------------------------------- px's own mtime
+
+/// A start through the shadow link or with `PX_TARGET` moves px's mtime to
+/// the time of the target's program, and mihomo already finds it there: the
+/// program itself with `lock = false`; with `lock = true` `.px-orig.<name>`
+/// once the start has locked it, with the ctime the lock has given it. With
+/// px there or later, a start writes nothing.
+#[test]
+fn a_start_moves_px_to_the_time_of_its_program() {
+    for lock in [false, true] {
+        for via in ["the shadow link", "PX_TARGET"] {
+            let fixture = Fixture::new(false, "").with_own_px();
+            let px = &fixture.px;
+            let real = fixture.program("tool", "v1");
+            let table = format!("bin = '{}'\nlock = {lock}", real.display());
+            fixture.add_target("tool", &table);
+            let link = fixture.dir.join("data/px/bin/tool");
+            if via == "the shadow link" {
+                let synced = fixture.run(&["sync"]);
+                assert!(synced.status.success(), "{synced:?}");
+                set_mtime(px, OLD);
+            }
+            let seen = match lock {
+                true => locked_dollar_zero(false, &real),
+                false => real.clone(),
+            };
+            let expected = format!("v1|{}|x|\n", seen.display());
+            let start = || {
+                let mut command = match via {
+                    "PX_TARGET" => fixture.command(&["x"]),
+                    _ => fixture.command_as(&link, &["x"]),
+                };
+                if via == "PX_TARGET" {
+                    command.env("PX_TARGET", "tool");
+                }
+                let done = Running::new(&mut command).finish();
+                let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+                let wanted = (Some(3), &*expected, "");
+                assert_eq!(outcome, wanted, "{via}, lock = {lock}: {done:?}");
+            };
+
+            let installed = stamp(&real);
+            if lock {
+                // The lock moves the ctime of the program past this one.
+                thread::sleep(TICK);
+            }
+            start();
+            let program = match lock {
+                true => orig_of(&real),
+                false => real.clone(),
+            };
+            let time = stamp(&program);
+            if lock {
+                assert!(installed < time, "{via}: {installed:?} {time:?}");
+            }
+            assert_eq!(modified(px), time, "{via}, lock = {lock}");
+            let at_mihomo = fixture.record("px-mtime");
+            assert_eq!(at_mihomo, Some(format!("{time:?}")), "{via}, lock = {lock}");
+            assert_left_alone(px, time, start);
+            fixture.assert_clean();
+        }
+    }
+}
+
+/// Behind the shim of a version manager a start moves px's mtime to the
+/// program the manager names: the program itself, or once it is locked, by
+/// the start or by hand with `lock = false`, its `.px-orig.<name>`; never to
+/// the shim or the stub. The start asks the manager once, and with
+/// `lock = false` it makes no data directory.
+#[test]
+fn a_start_follows_the_program_behind_a_shim() {
+    for (lock, by_hand) in [(false, false), (true, false), (false, true)] {
+        let case = format!("lock = {lock}, locked by hand: {by_hand}");
+        let fixture = Fixture::new(false, "").with_own_px();
+        let px = &fixture.px;
+        let real = fixture.program("tool", "v1");
+        let shim = fixture.shims(&real, ":");
+        let table = format!("bin = '{}'\nlock = {lock}", shim.display());
+        fixture.add_target("tool", &table);
+        // Newer than the program, so that px would show it had it followed the shim.
+        set_mtime(&shim, days_ahead(2, 222_222_222));
+        let program = days_ahead(1, 111_111_111);
+        set_mtime(&real, program);
+        if by_hand {
+            let done = fixture.run(&["lock", "tool"]);
+            assert!(done.status.success(), "{done:?}");
+            set_mtime(px, OLD);
+            fs::remove_file(fixture.dir.join("record/asked")).unwrap();
+        }
+        let locked = lock || by_hand;
+        let seen = match locked {
+            true => locked_dollar_zero(false, &real),
+            false => real.clone(),
+        };
+        let expected = format!("v1|{}|x|\n", seen.display());
+        let start = || {
+            let done = fixture.run_target("tool", &["x"]);
+            let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+            assert_eq!(outcome, (Some(3), &*expected, ""), "{case}: {done:?}");
+        };
+
+        start();
+        assert_eq!(modified(px), program, "{case}");
+        assert_eq!(locked_pair(&real).is_some(), locked, "{case}");
+        let asked = fixture.record("asked").unwrap();
+        assert_eq!(asked, "which tool\nexec tool x\n", "{case}");
+        if locked {
+            // The stub newer than its program.
+            set_mtime(&real, days_ahead(3, 333_333_333));
+            set_mtime(px, OLD);
+            start();
+            assert_eq!(modified(px), program, "{case}");
+        } else {
+            for dir in ["data", "home"] {
+                assert!(!fixture.dir.join(dir).exists(), "{dir}");
+            }
+        }
+        fixture.assert_clean();
+    }
+}
+
+/// `px -- <command>` runs what it is given and nothing more: it asks no
+/// version manager and locks nothing, even for the shim of a target with
+/// `lock = true`, and leaves px's times as they were.
+#[test]
+fn a_wrapped_command_asks_no_manager_and_leaves_px_alone() {
+    let fixture = Fixture::new(false, "").with_own_px();
+    let real = fixture.program("tool", "v1");
+    let shim = fixture.shims(&real, ":");
+    fixture.add_target("tool", &format!("bin = '{}'\nlock = true", shim.display()));
+    set_mtime(&real, days_ahead(1, 111_111_111));
+    // A write after this shows in the ctime.
+    thread::sleep(TICK);
+    let before = times(&fixture.px);
+    let done = fixture.run(&["--", shim.to_str().unwrap(), "x"]);
+    let expected = format!("v1|{}|x|\n", real.display());
+    let outcome = (done.status.code(), &*done.stdout, &*done.stderr);
+    assert_eq!(outcome, (Some(3), &*expected, ""), "{done:?}");
+    assert_eq!(fixture.record("asked").unwrap(), "exec tool x\n");
+    assert_eq!(locked_pair(&real), None);
+    assert_eq!(times(&fixture.px), before);
+    fixture.assert_clean();
+}
+
 // ---------------------------------------------------------------- helpers
 
 /// Not a test: the programs that `Fixture::helper` puts in `PATH`.
@@ -2029,6 +2200,8 @@ fn fake_mihomo() -> ! {
     let behaviour = std::env::var("PX_TEST_BEHAVIOUR").unwrap();
     let record = PathBuf::from(std::env::var("PX_TEST_RECORD").unwrap());
     let lost = record.join("lost").exists();
+    // The px of `Fixture::with_own_px` as mihomo starts.
+    let own_px = record.with_file_name("bin").join("px").metadata().ok();
     // Appears complete or not at all.
     let write = move |name: &str, content: &str| {
         let partial = record.join(format!("{name}.partial"));
@@ -2042,6 +2215,9 @@ fn fake_mihomo() -> ! {
     };
     let args = std::env::var("PX_TEST_ARGS").unwrap();
     write("pid", &std::process::id().to_string());
+    if let Some(px) = own_px {
+        write("px-mtime", &format!("{:?}", (px.mtime(), px.mtime_nsec())));
+    }
 
     let dir = args.lines().skip_while(|arg| *arg != "-d").nth(1);
     let dir = PathBuf::from(dir.unwrap());

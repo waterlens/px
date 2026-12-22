@@ -15,7 +15,7 @@ use crate::mihomo::Mihomo;
 use crate::signals::{self, Interrupted, Received, Signals};
 use crate::tempdir::TempDir;
 use crate::types::{self, Config, Invocation, LISTEN_HOST, LoadedConfig, Outcome, Plan, Result};
-use crate::{cli, lock, node, template, util};
+use crate::{cli, lock, node, stamp, template, util};
 
 /// Run the target behind its own mihomo. Everything is cleaned up on return.
 pub fn run(invocation: Invocation, loaded: LoadedConfig) -> Result<Outcome> {
@@ -40,7 +40,9 @@ fn supervise(invocation: &Invocation, loaded: &LoadedConfig, signals: &Signals) 
     let program =
         cli::resolve_program(invocation).map_err(|error| lock::explain(error, invocation))?;
     // May spawn a version manager to probe shims; run before mihomo or worker threads.
-    let restore_mounts = lock::prepare(invocation, &program);
+    let prepared = lock::prepare(invocation, &program);
+    // px's mtime follows the target's program; `px -- <command>` has none.
+    stamp::follow(prepared.program.as_slice());
     let link = node::select(invocation, config, &|name| std::env::var_os(name))?;
     let allow_tailscale = invocation.allow_tailscale.unwrap_or(config.allow_tailscale);
     let template = template::load(loaded, allow_tailscale)?;
@@ -67,7 +69,7 @@ fn supervise(invocation: &Invocation, loaded: &LoadedConfig, signals: &Signals) 
         deny_executables: config.deny_executables.clone(),
         mask_paths: config.mask_paths.clone(),
         unsandboxed_executables: unsandboxed_executables(invocation, config),
-        restore_mounts,
+        restore_mounts: prepared.restore_mounts,
         #[cfg(target_os = "linux")]
         linux: Some(isolation.plan),
         #[cfg(not(target_os = "linux"))]

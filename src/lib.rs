@@ -21,6 +21,7 @@ pub mod sandbox;
 pub mod shadow;
 pub mod signals;
 pub mod ssh;
+pub mod stamp;
 pub mod supervisor;
 pub mod tempdir;
 pub mod template;
@@ -86,7 +87,7 @@ pub fn run(argv0: &OsStr, args: Vec<OsString>) -> Result<Outcome> {
     let invocation = match cli::route(argv0, args, &loaded.config, &env)? {
         Action::Print(text) => return Ok(print_text(&text)),
         Action::Init(shell) => return Ok(print_text(&shadow::init(shell)?)),
-        Action::Sync => return shadow::sync(&loaded.config).map(|()| Outcome::Exited(0)),
+        Action::Sync => return sync(&loaded.config),
         Action::Lock(names) => return lock::lock_targets(&loaded.config, &names),
         Action::Unlock(names) => return lock::unlock_targets(&loaded.config, &names),
         Action::Doctor => return Ok(print_report(doctor::report(Ok(&loaded)))),
@@ -97,6 +98,14 @@ pub fn run(argv0: &OsStr, args: Vec<OsString>) -> Result<Outcome> {
         return exec_in_place(&invocation);
     }
     supervisor::run(invocation, loaded)
+}
+
+/// `px sync`: the shadow links, then px's mtime after the programs of all
+/// targets (`stamp`), even when a link failed. The outcome is that of the links.
+fn sync(config: &Config) -> Result<Outcome> {
+    let synced = shadow::sync(config);
+    stamp::follow(&lock::program_files(config));
+    synced.map(|()| Outcome::Exited(0))
 }
 
 fn exit_code(error: &anyhow::Error) -> Option<i32> {

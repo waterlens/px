@@ -30,6 +30,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use common::stamps::{
+    DAY, OLD, TICK, assert_left_alone, copy_px, days_ahead, modified, set_mtime, stamp, times,
+};
 use common::write_program;
 use px::sandbox::in_kernel_sandbox;
 
@@ -53,9 +56,12 @@ const SCRIPT: &str = "#!/bin/sh\nprintf '%s\\0' \"$0\" \"$@\"\ncat \"${0%/*}/bes
 const BESIDE: &str = "found beside\n";
 
 /// Per-test workspace with isolated `home/`, `data/` (shadow dir `data/px/bin`),
-/// `config.toml`, and `tools/px` symlinked to `px`.
+/// `config.toml`, and `tools/px`: a symlink to `PX`, or after
+/// [`Setup::with_own_px`] a copy of it that only this test runs.
 struct Setup {
     root: PathBuf,
+    /// What [`Setup::px`] runs: `PX`, or the test's own copy at `tools/px`.
+    px: PathBuf,
 }
 
 impl Setup {
@@ -73,6 +79,7 @@ impl Setup {
         // Canonicalize because px stores canonical paths and `/tmp` is a symlink on macOS.
         let setup = Self {
             root: dir.canonicalize().unwrap(),
+            px: PX.into(),
         };
         for name in ["home", "data", "tools"] {
             fs::create_dir(setup.at(name)).unwrap();
@@ -80,6 +87,15 @@ impl Setup {
         symlink(PX, setup.px_link()).unwrap();
         setup.config("");
         setup
+    }
+
+    /// Make `tools/px` a copy of px that only this test runs, with the mtime
+    /// `OLD`, so that the test may watch px's own file times.
+    fn with_own_px(mut self) -> Self {
+        fs::remove_file(self.px_link()).unwrap();
+        copy_px(&self.px_link());
+        self.px = self.px_link();
+        self
     }
 
     fn at(&self, name: &str) -> PathBuf {
@@ -90,7 +106,8 @@ impl Setup {
         self.at("data/px/bin")
     }
 
-    /// Symlink to `px` placed in `PATH`, referenced by shadow links and stubs.
+    /// `tools/px`, the px in `PATH` that shadow links and stubs name: a symlink
+    /// to `PX`, or the test's own copy.
     fn px_link(&self) -> PathBuf {
         self.at("tools/px")
     }
@@ -127,9 +144,18 @@ impl Setup {
     }
 
     fn px(&self, args: &[&str]) -> Command {
-        let mut command = self.command(PX);
+        let mut command = self.command(&self.px);
         command.args(args);
         command
+    }
+
+    /// What `px sync` says when it makes the link of target `name`.
+    fn created(&self, name: &str) -> String {
+        format!(
+            "px: created {} -> {}\n",
+            self.shadow().join(name).display(),
+            self.px_link().display()
+        )
     }
 
     /// Run `px <args>`, assert exit 0 and empty stdout, and return stderr.
@@ -142,32 +168,31 @@ impl Setup {
     #[cfg(target_os = "linux")]
     fn confined(&self, program: &Path) -> Command {
         let mut command = self.command(program);
-        // SAFETY: runs only async-signal-safe `prctl` calls on stack-local BPF data.
-        unsafe {
-            command.pre_exec(|| {
-                let allow = [libc::sock_filter {
-                    code: (libc::BPF_RET | libc::BPF_K) as u16,
-                    jt: 0,
-                    jf: 0,
-                    k: libc::SECCOMP_RET_ALLOW,
-                }];
-                let filter = libc::sock_fprog {
-                    len: 1,
-                    filter: allow.as_ptr().cast_mut(),
-                };
-                let installed = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
-                    && libc::prctl(
-                        libc::PR_SET_SECCOMP,
-                        libc::SECCOMP_MODE_FILTER,
-                        &raw const filter,
-                    ) == 0;
-                match installed {
-                    true => Ok(()),
-                    false => Err(std::io::Error::last_os_error()),
-                }
-            });
-        }
+        seccomp(&mut command, &ALLOW_ALL);
         command
+    }
+
+    /// `px <args>` where the kernel refuses px a new mtime, as it does when px
+    /// belongs to root or sits on a read-only file system.
+    #[cfg(target_os = "linux")]
+    fn px_without_utimensat(&self, args: &[&str]) -> Option<Command> {
+        let mut command = self.px(args);
+        seccomp(&mut command, &NO_UTIMENSAT);
+        Some(command)
+    }
+
+    /// The same with a Seatbelt profile that keeps px from writing to its own
+    /// file; `None` inside a sandbox, which macOS does not nest.
+    #[cfg(target_os = "macos")]
+    fn px_without_utimensat(&self, args: &[&str]) -> Option<Command> {
+        if in_kernel_sandbox() {
+            return None;
+        }
+        let px = self.px.to_str().unwrap();
+        let profile = format!("(version 1)(allow default)(deny file-write* (literal {px:?}))");
+        let mut command = self.command("/usr/bin/sandbox-exec");
+        command.args(["-p", &profile]).arg(&self.px).args(args);
+        Some(command)
     }
 
     /// Run `program` under an allow-all Seatbelt profile so `in_kernel_sandbox()`
@@ -208,11 +233,12 @@ impl Setup {
         path
     }
 
-    /// Symlink to `px` named after a target, testing symlink invocation mode.
+    /// Symlink named after a target to the px that [`Setup::px`] runs (`PX`, or
+    /// the test's own copy), testing symlink invocation mode.
     fn target_link(&self, name: &str) -> PathBuf {
         let link = self.at("links").join(name);
         fs::create_dir_all(link.parent().unwrap()).unwrap();
-        symlink(PX, &link).unwrap();
+        symlink(&self.px, &link).unwrap();
         link
     }
 
@@ -239,6 +265,75 @@ impl Setup {
 impl Drop for Setup {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// One instruction of a seccomp filter; `jt` and `jf` are the jumps of `BPF_JMP`.
+#[cfg(target_os = "linux")]
+const fn bpf(code: u32, k: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter {
+        code: code as u16,
+        jt,
+        jf,
+        k,
+    }
+}
+
+/// Allows every system call.
+#[cfg(target_os = "linux")]
+const ALLOW_ALL: [libc::sock_filter; 1] = [bpf(
+    libc::BPF_RET | libc::BPF_K,
+    libc::SECCOMP_RET_ALLOW,
+    0,
+    0,
+)];
+
+/// Fails `utimensat`, which px sets its own mtime with, with `EPERM`, and
+/// allows every other system call.
+#[cfg(target_os = "linux")]
+const NO_UTIMENSAT: [libc::sock_filter; 4] = [
+    bpf(
+        libc::BPF_LD | libc::BPF_W | libc::BPF_ABS,
+        std::mem::offset_of!(libc::seccomp_data, nr) as u32,
+        0,
+        0,
+    ),
+    bpf(
+        libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+        libc::SYS_utimensat as u32,
+        0,
+        1,
+    ),
+    bpf(
+        libc::BPF_RET | libc::BPF_K,
+        libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
+        0,
+        0,
+    ),
+    bpf(libc::BPF_RET | libc::BPF_K, libc::SECCOMP_RET_ALLOW, 0, 0),
+];
+
+/// Have the process `command` starts run under the seccomp `filter`.
+#[cfg(target_os = "linux")]
+fn seccomp(command: &mut Command, filter: &'static [libc::sock_filter]) {
+    // SAFETY: runs only async-signal-safe `prctl` calls on static BPF data.
+    unsafe {
+        command.pre_exec(move || {
+            let program = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_ptr().cast_mut(),
+            };
+            let installed = libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                && libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER,
+                    &raw const program,
+                ) == 0;
+            match installed {
+                true => Ok(()),
+                false => Err(std::io::Error::last_os_error()),
+            }
+        });
     }
 }
 
@@ -1656,10 +1751,10 @@ fn a_version_manager_that_does_not_answer_is_stopped_at_the_limit() {
     let child = setup.at("child");
     let body = format!("sleep 30 &\necho $! > {}\nwait\n", sh_quote(&child));
     shims_with(&setup, &body);
-    setup.px_ok(&["sync"]);
     let started = Instant::now();
     let stderr = setup.px_ok(&["lock", "mytool"]);
     let took = started.elapsed();
+    // Asked once: neither the links before the lock nor px's mtime after it ask again.
     assert!(
         took >= Duration::from_secs(5) && took < Duration::from_secs(9),
         "{took:?}"
@@ -1672,8 +1767,8 @@ fn a_version_manager_that_does_not_answer_is_stopped_at_the_limit() {
     assert_eq!(
         stderr,
         format!(
-            "px: {} is up to date\npx: warning: `mytool` is not locked: {why}\n",
-            setup.shadow().display()
+            "{}px: warning: `mytool` is not locked: {why}\n",
+            setup.created("mytool")
         )
     );
     // Background child was killed along with the manager's process group.
@@ -2034,6 +2129,380 @@ fn an_old_directory_px_cannot_search_is_still_an_error() {
         "{stderr}"
     );
     assert_eq!(setup.record()["files"][old_text], "mytool");
+}
+
+// ---------------------------------------------------------- px's own mtime
+
+/// `px sync` moves px's mtime to the newest `max(mtime, ctime)` among the
+/// programs of all targets, whatever their `shadow` and `lock`, to the
+/// nanosecond; a `bin` that is a symlink counts by the program it leads to. A
+/// target whose program is missing or not in `PATH` is left out without a
+/// word. With px there or later, nothing is written.
+#[test]
+fn sync_moves_px_to_the_newest_program_of_its_targets() {
+    let setup = Setup::new("stamp-sync").with_own_px();
+    let px = setup.px_link();
+    // `bin/beta -> ../lib/beta -> ../beta/beta`, links with times of their own.
+    for dir in ["bin", "lib"] {
+        fs::create_dir(setup.at(dir)).unwrap();
+    }
+    symlink("../beta/beta", setup.at("lib/beta")).unwrap();
+    symlink("../lib/beta", setup.at("bin/beta")).unwrap();
+    let mut config = String::new();
+    // The newest program is neither the first target's nor the last one's.
+    for (name, time, extra) in [
+        ("alpha", days_ahead(1, 111_111_111), ""),
+        ("beta", days_ahead(3, 333_333_333), "shadow = false"),
+        ("gamma", days_ahead(2, 222_222_222), "lock = true"),
+    ] {
+        let script = format!("#!/bin/sh\necho {name}\n");
+        let real = setup.script(&format!("{name}/{name}"), &script, 0o755);
+        set_mtime(&real, time);
+        let bin = match name {
+            "beta" => setup.at("bin/beta"),
+            _ => real,
+        };
+        config += &target(name, &bin, extra);
+    }
+    config += &target("missing", Path::new("/nonexistent/x"), "");
+    config += &target("unknown", Path::new("px-test-no-such-command"), "");
+    setup.config(&config);
+
+    let stderr = setup.px_ok(&["sync"]);
+    let created = ["alpha", "gamma", "missing", "unknown"].map(|name| setup.created(name));
+    assert_eq!(stderr, created.concat());
+    // That of the program `bin/beta` leads to, which no link has.
+    let newest = stamp(&setup.at("beta/beta"));
+    assert_eq!(modified(&px), newest);
+    let up_to_date = format!("px: {} is up to date\n", setup.shadow().display());
+    assert_left_alone(&px, newest, || {
+        assert_eq!(setup.px_ok(&["sync"]), up_to_date);
+    });
+}
+
+/// For a locked target `px sync` follows `.px-orig.<name>`, never the stub,
+/// and a stub whose program is gone leaves nothing to follow.
+#[test]
+fn sync_follows_the_program_of_a_locked_target_never_its_stub() {
+    let setup = Setup::new("stamp-sync-locked").with_own_px();
+    let px = setup.px_link();
+    let real = script_target(&setup, "lock = true");
+    setup.px_ok(&["lock"]);
+    let program = days_ahead(1, 111_111_111);
+    set_mtime(&orig_of(&real), program);
+    set_mtime(&real, days_ahead(2, 222_222_222));
+    let up_to_date = format!("px: {} is up to date\n", setup.shadow().display());
+    for (gone, expected) in [(false, program), (true, OLD)] {
+        if gone {
+            fs::remove_file(orig_of(&real)).unwrap();
+        }
+        set_mtime(&px, OLD);
+        assert_eq!(setup.px_ok(&["sync"]), up_to_date);
+        assert_eq!(modified(&px), expected, "program gone: {gone}");
+    }
+}
+
+/// `px doctor`, `px unlock` and `px init` leave px's times alone, however
+/// new the programs of the targets are.
+#[test]
+fn doctor_unlock_and_init_leave_px_alone() {
+    let setup = Setup::new("stamp-left-alone").with_own_px();
+    let px = setup.px_link();
+    let real = script_target(&setup, "lock = true");
+    setup.px_ok(&["lock"]);
+    set_mtime(&orig_of(&real), days_ahead(1, 111_111_111));
+    // A write after this shows in the ctime.
+    thread::sleep(TICK);
+    let before = times(&px);
+    for args in [&["doctor"][..], &["unlock"], &["init", "bash"]] {
+        let output = run(&mut setup.px(args));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let code = output.status.code();
+        assert!(matches!(code, Some(0 | 1)), "{args:?}: {stderr}");
+        assert_eq!(times(&px), before, "{args:?}");
+    }
+    assert_eq!(fs::read_to_string(&real).unwrap(), SCRIPT);
+}
+
+/// When `px sync` cannot make the links, px's mtime moves all the same, and
+/// the command says and exits what it did before.
+#[test]
+fn sync_moves_px_also_when_it_cannot_make_the_links() {
+    let setup = Setup::new("stamp-sync-fails").with_own_px();
+    let px = setup.px_link();
+    let real = setup.script("opt/mytool", "#!/bin/sh\n", 0o755);
+    let in_the_way = setup.shadow().join("dir");
+    fs::create_dir_all(&in_the_way).unwrap();
+    let refused = format!(
+        "px: cannot link `dir`: {} is not a symlink, px leaves it alone; move it away or set \
+         `shadow = false` for `dir`\n",
+        in_the_way.display()
+    );
+    let unlinkable = "px: cannot link target `a/b` to px: the name contains `/`; set \
+                      `shadow = false` for it\n";
+    for (other, said) in [
+        (
+            "dir",
+            refused + &setup.created("mytool") + "px: cannot make 1 of the 2 links\n",
+        ),
+        ("a/b", unlinkable.to_string()),
+    ] {
+        let other_target = target(other, Path::new("/nonexistent/x"), "");
+        setup.config(&(other_target + &target("mytool", &real, "")));
+        set_mtime(&px, OLD);
+        let stderr = quiet(&run(&mut setup.px(&["sync"])), 1);
+        assert_eq!(stderr, said, "{other}");
+        assert_eq!(modified(&px), stamp(&real), "{other}");
+    }
+}
+
+/// A version put in place with an mtime older than px's, as a downgrade or an
+/// archive that keeps build times leaves it, still moves px: to its ctime,
+/// the time it was put in place.
+#[test]
+fn sync_moves_px_to_an_older_build_by_the_time_it_was_put_in_place() {
+    let setup = Setup::new("stamp-downgrade").with_own_px();
+    let px = setup.px_link();
+    let real = setup.script("opt/mytool", &version(2), 0o755);
+    setup.config(&target("mytool", &real, ""));
+    setup.px_ok(&["sync"]);
+    let followed = modified(&px);
+    assert_eq!(followed, stamp(&real));
+
+    // Built a day before version 2, put in place a tick after px followed it.
+    thread::sleep(TICK);
+    let older = setup.script("opt/mytool.new", &version(1), 0o755);
+    set_mtime(&older, (followed.0 - DAY, followed.1));
+    fs::rename(&older, &real).unwrap();
+    let up_to_date = format!("px: {} is up to date\n", setup.shadow().display());
+    assert_eq!(setup.px_ok(&["sync"]), up_to_date);
+    let (built, installed) = times(&real);
+    assert!(
+        built < followed && followed < installed,
+        "{built:?} {followed:?} {installed:?}"
+    );
+    assert_eq!(modified(&px), installed);
+}
+
+/// `px lock`, with names and without, moves px's mtime once it has locked: to
+/// `.px-orig.<name>`, whose ctime the lock has just moved, never to its stub,
+/// or to a target the run does not lock, whichever is newer. With px there or
+/// later, nothing is written.
+#[test]
+fn lock_moves_px_to_what_it_has_locked_and_to_the_other_targets() {
+    for args in [&["lock", "mytool"][..], &["lock"]] {
+        let setup = Setup::new("stamp-lock").with_own_px();
+        let px = setup.px_link();
+        let real = setup.script("opt/mytool", "#!/bin/sh\necho mine\n", 0o755);
+        let other = setup.script("other/other", "#!/bin/sh\necho other\n", 0o755);
+        let config = target("mytool", &real, "lock = true") + &target("other", &other, "");
+        setup.config(&config);
+        let installed = stamp(&real);
+        // The lock moves the ctime of the program past this one.
+        thread::sleep(TICK);
+        let stderr = setup.px_ok(args);
+        let locked = format!("px: locked `mytool`: {}\n", real.display());
+        let created = setup.created("mytool") + &setup.created("other");
+        assert_eq!(stderr, created + &locked, "{args:?}");
+        let orig = orig_of(&real);
+        let time = stamp(&orig);
+        assert!(installed < time, "{args:?}: {installed:?} {time:?}");
+        assert_eq!(modified(&px), time, "{args:?}");
+
+        // The stub newer than its program.
+        let program = days_ahead(1, 111_111_111);
+        set_mtime(&orig, program);
+        set_mtime(&real, days_ahead(2, 222_222_222));
+        let already = format!(
+            "px: {} is up to date\npx: `mytool` is already locked: {}\n",
+            setup.shadow().display(),
+            real.display()
+        );
+        assert_eq!(setup.px_ok(args), already, "{args:?}");
+        assert_eq!(modified(&px), program, "{args:?}");
+
+        let newest = days_ahead(3, 333_333_333);
+        set_mtime(&other, newest);
+        assert_eq!(setup.px_ok(args), already, "{args:?}");
+        assert_eq!(modified(&px), newest, "{args:?}");
+        assert_left_alone(&px, newest, || {
+            assert_eq!(setup.px_ok(args), already, "{args:?}");
+        });
+    }
+}
+
+/// When `px lock` has nothing to lock, or cannot lock it, px's mtime moves to
+/// the programs of the other targets all the same, and the command says and
+/// exits what it did before.
+#[test]
+fn lock_moves_px_also_when_it_locks_nothing() {
+    let setup = Setup::new("stamp-lock-nothing").with_own_px();
+    let px = setup.px_link();
+    let real = setup.script("opt/mytool", "#!/bin/sh\n", 0o755);
+    let mytool = target("mytool", &real, "");
+    let missing = target("missing", Path::new("/nonexistent/x"), "lock = true");
+    let cannot = "px: cannot lock `missing`: cannot execute /nonexistent/x: No such file or \
+                  directory (os error 2)\n";
+    for (config, code, said) in [
+        (
+            mytool.clone(),
+            0,
+            setup.created("mytool") + "px: no target has `lock = true`, nothing to lock\n",
+        ),
+        (missing + &mytool, 1, setup.created("missing") + cannot),
+    ] {
+        setup.config(&config);
+        set_mtime(&px, OLD);
+        let stderr = quiet(&run(&mut setup.px(&["lock"])), code);
+        assert_eq!(stderr, said);
+        assert_eq!(modified(&px), stamp(&real), "{said}");
+    }
+}
+
+/// When an upgrade has replaced the stub, `px lock` locks the new version
+/// again and moves px's mtime to it: to the ctime the lock has just given
+/// `.px-orig.<name>`, though the version was built long before.
+#[test]
+fn lock_after_an_upgrade_moves_px_to_the_version_it_locked_again() {
+    let setup = Setup::new("stamp-relock").with_own_px();
+    let px = setup.px_link();
+    let (real, _) = upgraded(&setup);
+    set_mtime(&real, OLD);
+    let installed = stamp(&real);
+    // The lock moves the ctime of the new version past this one.
+    thread::sleep(TICK);
+    let stderr = setup.px_ok(&["lock", "mytool"]);
+    let again = format!(
+        "px: locked `mytool` again, a new version had replaced its stub: {}\n",
+        real.display()
+    );
+    assert!(stderr.ends_with(&again), "{stderr}");
+    let locked = stamp(&orig_of(&real));
+    assert!(installed < locked, "{installed:?} {locked:?}");
+    assert_eq!(modified(&px), locked);
+}
+
+/// The `which` questions the manager of `shims_with` was asked since the last
+/// call, in byte order; forgets them.
+fn questions(setup: &Setup) -> Vec<String> {
+    let asked = setup.at("asked");
+    let text = fs::read_to_string(&asked).unwrap_or_default();
+    let _ = fs::remove_file(&asked);
+    let mut questions: Vec<_> = text
+        .lines()
+        .filter(|line| line.starts_with("which "))
+        .map(String::from)
+        .collect();
+    questions.sort();
+    questions
+}
+
+/// Behind the shims of a version manager px's mtime follows the programs the
+/// manager names, never a shim, and for a locked program `.px-orig.<name>`,
+/// never the stub. `px sync` asks the manager once for each target, and so
+/// does `px lock`, which does not ask again about what it has locked.
+#[test]
+fn px_follows_the_programs_behind_shims_and_asks_their_manager_once() {
+    for args in [&["lock", "mytool"][..], &["lock"]] {
+        let setup = Setup::new("stamp-shims").with_own_px();
+        let px = setup.px_link();
+        let mytool = setup.script("versions/1.0/bin/mytool", &version(1), 0o755);
+        let other = setup.script("versions/2.0/bin/other", &version(2), 0o755);
+        let body = format!(
+            "case $2 in\nmytool) printf '%s\\n' {} ;;\nother) printf '%s\\n' {} ;;\n\
+             *) exit 1 ;;\nesac\n",
+            sh_quote(&mytool),
+            sh_quote(&other)
+        );
+        let shim = shims_with(&setup, &body);
+        let other_shim = setup.at("shims/other");
+        let config = target("mytool", &shim, "lock = true") + &target("other", &other_shim, "");
+        setup.config(&config);
+        // Newer than any program, so that px would show it had it followed a shim.
+        for shim in [&shim, &other_shim] {
+            set_mtime(shim, days_ahead(4, 444_444_444));
+        }
+        let program = days_ahead(1, 111_111_111);
+        set_mtime(&mytool, program);
+        let once = ["which mytool", "which other"];
+
+        setup.px_ok(&["sync"]);
+        assert_eq!(modified(&px), program, "{args:?}");
+        assert_eq!(questions(&setup), once, "{args:?}");
+
+        set_mtime(&px, OLD);
+        let stderr = setup.px_ok(args);
+        let locked = format!("px: locked `mytool`: {}\n", mytool.display());
+        assert!(stderr.ends_with(&locked), "{args:?}: {stderr}");
+        // `.px-orig.mytool` has kept the program's mtime.
+        assert_eq!(modified(&px), program, "{args:?}");
+        assert_eq!(questions(&setup), once, "{args:?}");
+
+        // The stub newer still, and the program of the target the run does
+        // not lock newer than that of `mytool`.
+        set_mtime(&mytool, days_ahead(3, 333_333_333));
+        let newest = days_ahead(2, 222_222_222);
+        set_mtime(&other, newest);
+        setup.px_ok(args);
+        assert_eq!(modified(&px), newest, "{args:?}");
+        assert_eq!(questions(&setup), once, "{args:?}");
+    }
+}
+
+/// `px sync`, and `px lock` for the targets it does not lock, give the version
+/// managers of all those targets 5 s in all, and say nothing about one that
+/// did not answer.
+#[test]
+fn sync_and_lock_give_managers_that_do_not_answer_5s_in_all_and_say_nothing() {
+    // Both at once: each takes the 5 s.
+    let running = ["sync", "lock"].map(|command| {
+        let setup = Setup::new(&format!("stamp-limit-{command}"));
+        let shim = shims_with(&setup, "exec sleep 30\n");
+        let other = setup.at("shims/other");
+        setup.config(&(target("mytool", &shim, "") + &target("other", &other, "")));
+        let started = Instant::now();
+        let running = start(&mut setup.px(&[command]), b"");
+        (setup, command, started, running)
+    });
+    for (setup, command, started, running) in running {
+        let output = running.finish();
+        let took = started.elapsed();
+        assert!(
+            took >= Duration::from_secs(5) && took < Duration::from_secs(9),
+            "{command}: {took:?}"
+        );
+        let mut said = setup.created("mytool") + &setup.created("other");
+        if command == "lock" {
+            said += "px: no target has `lock = true`, nothing to lock\n";
+        }
+        assert_eq!(quiet(&output, 0), said, "{command}");
+    }
+}
+
+/// When px may not change its own mtime, `px sync` and `px lock` still do
+/// all the rest, and say and exit what they do otherwise.
+#[test]
+fn sync_and_lock_go_on_when_px_may_not_change_its_mtime() {
+    let setup = Setup::new("stamp-refused").with_own_px();
+    let real = script_target(&setup, "lock = true");
+    let locked = format!(
+        "px: {} is up to date\npx: locked `mytool`: {}\n",
+        setup.shadow().display(),
+        real.display()
+    );
+    for (args, said) in [
+        (&["sync"][..], setup.created("mytool")),
+        (&["lock", "mytool"], locked),
+    ] {
+        let Some(mut command) = setup.px_without_utimensat(args) else {
+            eprintln!("SKIPPED: this process is in a sandbox, and macOS does not nest them");
+            return;
+        };
+        assert_eq!(quiet(&run(&mut command), 0), said, "{args:?}");
+        assert_eq!(modified(&setup.px_link()), OLD, "{args:?}");
+    }
+    let stub_of_px = stub(&setup.px_link(), &real);
+    assert_eq!(fs::read_to_string(&real).unwrap(), stub_of_px);
 }
 
 // ------------------------------------------------------------------ doctor

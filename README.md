@@ -56,6 +56,8 @@ px --url 'anytls://password@example.com' --scheme socks5h -- git fetch
 
 影子目录位于 `${XDG_DATA_HOME:-$HOME/.local/share}/px/bin`（`XDG_DATA_HOME` 为空或相对路径时忽略）。`px sync` 在该目录为所有 `shadow = true`（默认）的目标创建指向 `px` 的同名软链接，并清理失效或多余的软链接；若目标名处已有普通文件或目录则保留不动，处理完其余目标后报错并以 1 退出。`px` 安装路径变更后，重新运行 `px sync` 即可更新软链接。
 
+`px sync`、`px lock` 及启动目标前，`px` 将自身 `mtime` 推进至目标真实可执行文件（穿透软链接与版本管理器 shim，已上锁时为 `.px-orig.<文件名>`）的 `max(mtime, ctime)`，使按 `realpath` 与文件时间戳缓存程序信息的宿主工具在目标升级或降级后能感知变更。`px` 的 `mtime` 已不早于该时间时不作改动；无法修改 `px`（如属于 `root` 或位于只读文件系统）时跳过且不报错。
+
 `px init <shell>` 输出一段初始化脚本，立即将影子目录置于 `PATH` 首位，并在每次显示提示符前检查：若 nvm、conda、direnv、`brew shellenv` 等将其他目录插入 `PATH` 前端，则将影子目录移回首位并去重。该检查仅使用 shell 内置命令，不改变上一条命令的退出码。将以下内容加在 shell 启动文件末尾：
 
 ```sh
@@ -70,7 +72,7 @@ px init fish | source    # ~/.config/fish/config.fish
 
 影子目录仅拦截通过 `PATH` 发起的调用。若需拦截脚本、定时任务或桌面入口按绝对路径直接执行的调用，可为目标设置 `lock = true` 并运行 `px lock`。
 
-`px lock` 先执行 `px sync`，再处理各 `lock = true` 目标（传入 `<目标>...` 时仅处理指定目标，即使其设为 `lock = false`）：解析 `bin` 定位真实可执行文件，将原文件保留于同目录的 `.px-orig.<文件名>`（inode、权限与签名不变，指向原路径的入口软链接亦不变），并在原路径写入具备执行权限的锁桩：
+`px lock` 先更新影子目录中的软链接，再处理各 `lock = true` 目标（传入 `<目标>...` 时仅处理指定目标，即使其设为 `lock = false`）：解析 `bin` 定位真实可执行文件，将原文件保留于同目录的 `.px-orig.<文件名>`（inode、权限与签名不变，指向原路径的入口软链接亦不变），并在原路径写入具备执行权限的锁桩：
 
 ```sh
 #!/bin/sh
@@ -171,7 +173,7 @@ px（父进程，不进沙箱）
 - 文件锁仅拦截锁桩所在路径的调用；其他目录中的硬链接（`px lock` 与 `px doctor` 会提示数量）、`.px-orig.<文件名>` 本身、同一程序的其他安装副本，以及版本管理器中未激活的其他版本均不受拦截。反之，若多命令程序仅通过单个改名软链接暴露（如仅含一个 shim 的 `mise`），`px` 无法识别多命令共用，会直接锁定该程序本体（加锁前可通过 `px doctor` 的 `real_bin` 核对）。
 - 经锁桩执行时（macOS、Linux 非命名空间模式，或沙箱内再调用的其他已锁程序），内核记录的可执行路径（如 `/proc/self/exe`）与脚本 `$0` 均为 `.px-orig.<文件名>`，仅二进制程序的 `argv[0]` 保持原路径；依赖 `$0` 分发逻辑的脚本或将自身路径写入配置的功能会受影响。Linux 命名空间模式下，主目标的原路径与 `.px-orig.<文件名>` 均以只读方式挂载，沙箱内无法自我更新（其他已锁程序及外部硬链接无此挂载）。
 - macOS 内核不支持以脚本充当 `#!` 解释器，脚本首行不能直接指定已锁程序的路径（直接 `execve` 报 `Exec format error`，shell、`execvp` 与 `px` 则会回退至 `/bin/sh` 执行脚本）。应改用 `#!/usr/bin/env <命令>`，或对该解释器禁用文件锁；Linux 无此限制。
-- 解析版本管理器 shim 时（`px lock`、`px unlock`、`px doctor` 及启动 `lock = true` 的目标前），`px` 会在独立沙箱内运行 `<管理器> which <命令>`（单次解析合计限时 5 秒，设 `lock = false` 后启动时不再运行）。探测沙箱禁止网络与 Unix socket 通信、Linux 跨进程跟踪与内存读写，以及 macOS 的 launchd、LaunchServices 与 Apple Event 调用（无法施加沙箱时拒绝执行），但仍保留文件系统读写与发送信号权限。
+- 解析版本管理器 shim 时（`px sync`、`px lock`、`px unlock`、`px doctor` 及启动目标前），`px` 会在独立沙箱内运行 `<管理器> which <命令>`（单次解析合计限时 5 秒；`px sync` 的全部目标共用 5 秒，`px lock` 未处理的其余目标同理）。探测沙箱禁止网络与 Unix socket 通信、Linux 跨进程跟踪与内存读写，以及 macOS 的 launchd、LaunchServices 与 Apple Event 调用（无法施加沙箱时拒绝执行），但仍保留文件系统读写与发送信号权限。
 - Bash 5.1 之前（如 macOS 自带的 3.2），`px init` 注册的钩子先于既有 `PROMPT_COMMAND` 执行；若后续提示符命令再次修改 `PATH`，仍可能将其他目录置于影子目录之前。
 
 ## 测试

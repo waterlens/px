@@ -3400,6 +3400,8 @@ mod macos {
     pub const BLOCKED_EXIT: i32 = 126;
     /// What the target leaves in a temp dir with a `config.yaml`.
     pub const TEMP_DIR_WITH_CONFIG: [&str; 1] = ["config.yaml"];
+    /// px's temp dir, for the role `temp-dir`.
+    const PX_DIR: &str = "PX_TEST_PX_DIR";
 
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub enum Mode {
@@ -3470,6 +3472,14 @@ mod macos {
                         assert_eq!(errno, Some(libc::ECONNREFUSED), "{address}: {error}");
                     }
                 }
+            }
+            // Try to write there, also as a child. What came of it is seen from
+            // outside.
+            "temp-dir" => {
+                let dir = PathBuf::from(std::env::var(PX_DIR).unwrap());
+                let _ = fs::write(dir.join("config.yaml"), "changed");
+                let mut child = Command::new("/usr/bin/touch");
+                child.arg(dir.join("by-child")).status().unwrap();
             }
             _ => panic!("unknown role {role}"),
         }
@@ -3639,6 +3649,12 @@ mod macos {
         PS
     }
 
+    /// The current user, as px sees it.
+    fn me() -> u32 {
+        // SAFETY: cannot fail.
+        unsafe { libc::geteuid() }
+    }
+
     /// A name in `/tmp`, removed also if an assertion fails.
     struct InTmp(PathBuf);
 
@@ -3692,61 +3708,40 @@ mod macos {
         }
     }
 
-    /// The first directory on the way to `path` that is not root's. Those above
-    /// it are root's, and closed to others.
-    fn first_not_of_root(path: &Path) -> PathBuf {
-        let real = path.canonicalize().unwrap();
-        let mut dirs: Vec<_> = real.ancestors().collect();
-        dirs.reverse();
-        for dir in dirs {
-            let meta = fs::symlink_metadata(dir).unwrap();
-            if meta.uid() != 0 {
-                return dir.into();
-            }
-            assert_eq!(meta.mode() & 0o022, 0, "{}", dir.display());
-        }
-        panic!("{} is root's", path.display());
-    }
-
     /// Whatever others could replace, or is not a program, ends the launch
     /// before the target starts, also behind an entry that is fine. In `/tmp`
-    /// it is `/private/tmp` that others can write to; a program of the user's
-    /// is in a directory of the user's.
+    /// it is `/private/tmp` that others can write to; `/private/var/at` is
+    /// `daemon`'s.
     #[test]
     fn an_unsandboxed_executable_that_is_not_safe_is_fatal() {
         let mut supervisor = Supervisor::new(Mode::Seatbelt);
         let target = supervisor.program("target");
-        let copy = supervisor.work_path("ps");
-        let copied = Command::new("cp").arg(ps()).arg(&copy).status();
-        assert!(copied.unwrap().success());
         let link = InTmp::new("link-to-ps");
         symlink(PS, &link.0).unwrap();
         let missing = InTmp::new("missing");
         let tmp = Path::new("/private/tmp");
-        let writable = "is writable by its group or by others";
-        let mut cases = vec![
+        let writable = "is writable by others";
+        let foreign = Path::new("/private/var/at");
+        let owner = fs::symlink_metadata(foreign).unwrap().uid();
+        assert!(![0, me()].contains(&owner), "{owner}");
+        let cases = [
+            (link.0.clone(), Some(tmp), writable),
+            (missing.0.clone(), Some(tmp), writable),
             (
-                copy.clone(),
-                Some(first_not_of_root(&copy)),
-                "is not owned by root",
+                foreign.join("px-no-such-program"),
+                Some(foreign),
+                "is not owned by root or the current user",
             ),
-            (link.0.clone(), Some(tmp.into()), writable),
-            (missing.0.clone(), Some(tmp.into()), writable),
             // A share link put here by mistake is not shown, nor any part of it.
             ("/tmp/px://user@host".into(), None, writable),
             ("/bin".into(), None, "is not a regular file"),
             // The entry itself is at fault, behind directories of root's.
             ("/dev/null".into(), None, writable),
-        ];
-        // SAFETY: cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
-            eprintln!("SKIPPED for /dev/fd/1: root owns px's stdout");
-        } else {
             // px's stdout, a pipe of this process's.
-            cases.push(("/dev/fd/1".into(), None, "is not owned by root"));
-        }
+            ("/dev/fd/1".into(), None, "is not a regular file"),
+        ];
         for (entry, at, problem) in cases {
-            supervisor.plan.unsandboxed_executables = vec![PS.into(), entry.clone()];
+            supervisor.plan.unsandboxed_executables = vec![ps().into(), entry.clone()];
             let output = supervisor.run(&target, &[]);
             let entry = entry.to_str().unwrap();
             let shown = if entry.contains("://") {
@@ -3776,8 +3771,7 @@ mod macos {
         let meta = fs::symlink_metadata(closed).unwrap();
         let of_root = meta.is_dir() && meta.uid() == 0 && meta.mode() & 0o077 == 0;
         assert!(of_root, "{}: {meta:?}", closed.display());
-        // SAFETY: cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
+        if me() == 0 {
             eprintln!("SKIPPED: root may look everywhere");
             return;
         }
@@ -3834,8 +3828,7 @@ mod macos {
     /// it cannot read either.
     #[test]
     fn an_unsandboxed_executable_may_be_unreadable() {
-        // SAFETY: cannot fail.
-        if unsafe { libc::geteuid() } == 0 {
+        if me() == 0 {
             eprintln!("SKIPPED: root may read every program");
             return;
         }
@@ -3921,6 +3914,69 @@ mod macos {
             assert!(output.status.success(), "{}: {output:?}", program.display());
             let config = fs::read_to_string(supervisor.path("config.yaml")).unwrap();
             assert_eq!(config, "changed\n", "{}", program.display());
+        }
+    }
+
+    /// A program of the user's own, installed as Homebrew does it: a link in
+    /// `bin` leads to it in `Cellar`, and the group may write to both. Listed by
+    /// either name and started by either, it is not in the sandbox, nor is its
+    /// child. The program is a copy of this test: a copy of `/bin/sh` or another
+    /// program of the system's is killed at the start (seen on macOS 27).
+    #[test]
+    fn a_listed_program_of_the_users_own_is_not_in_the_sandbox() {
+        let mut supervisor = Supervisor::new(Mode::Seatbelt);
+        let [bin, cellar] = ["bin", "Cellar"].map(|name| supervisor.work_path(name));
+        let keg = cellar.join("tool/1.0/bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&keg).unwrap();
+        for dir in [&bin, &cellar] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o775)).unwrap();
+        }
+        let (link, file) = (bin.join("tool"), keg.join("tool"));
+        let copied = Command::new("cp")
+            .arg(std::env::current_exe().unwrap())
+            .arg(&file)
+            .status();
+        assert!(copied.unwrap().success());
+        symlink("../Cellar/tool/1.0/bin/tool", &link).unwrap();
+        let real = link.canonicalize().unwrap();
+        assert_eq!(real, file.canonicalize().unwrap());
+
+        let lstat = |path: &Path| fs::symlink_metadata(path).unwrap();
+        for dir in [&bin, &cellar] {
+            let meta = lstat(dir);
+            assert_eq!((meta.uid(), meta.mode() & 0o7777), (me(), 0o775));
+        }
+        assert!(lstat(&link).is_symlink() && lstat(&link).uid() == me());
+        assert!(lstat(&real).is_file() && lstat(&real).uid() == me());
+        for dir in real.ancestors() {
+            let meta = lstat(dir);
+            assert!(
+                [0, me()].contains(&meta.uid()) && meta.mode() & 0o002 == 0,
+                "this test needs a TMPDIR that others cannot write to, unlike /tmp: {}: {meta:?}",
+                dir.display()
+            );
+        }
+
+        let dir = supervisor.dir.0.to_str().unwrap().to_owned();
+        supervisor.env(PX_DIR, dir);
+        for listed in [None, Some(&link), Some(&real)] {
+            supervisor.plan.unsandboxed_executables = listed.into_iter().cloned().collect();
+            for program in [&link, &real] {
+                fs::write(supervisor.path("config.yaml"), "original").unwrap();
+                let _ = fs::remove_file(supervisor.path("by-child"));
+                let command = [&[program.to_str().unwrap()][..], &INSIDE].concat();
+                let output = supervisor.run_role("temp-dir", &command);
+                let what = format!("listed: {listed:?}, started: {program:?}: {output:?}");
+                assert!(output.status.success(), "{what}");
+                let config = fs::read_to_string(supervisor.path("config.yaml")).unwrap();
+                let by_child = supervisor.path("by-child").exists();
+                let expected = match listed {
+                    Some(_) => ("changed", true),
+                    None => ("original", false),
+                };
+                assert_eq!((&*config, by_child), expected, "{what}");
+            }
         }
     }
 

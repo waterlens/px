@@ -1306,9 +1306,8 @@ fn an_unsandboxed_executable_that_is_not_safe_stops_px() {
     let missing = format!("/tmp/px-no-such-program-{}", std::process::id());
     let config = format!("default_node = \"test\"\nunsandboxed_executables = [{missing:?}]\n");
     let fixture = Fixture::with_config("", &config);
-    let reason = format!(
-        "px: unsandboxed_executables: {missing}: /private/tmp is writable by its group or by others\n"
-    );
+    let reason =
+        format!("px: unsandboxed_executables: {missing}: /private/tmp is writable by others\n");
     assert_refused(&fixture, &[], &reason);
 }
 

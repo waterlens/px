@@ -1,6 +1,8 @@
 //! Check `unsandboxed_executables` on this machine. Seatbelt lets the programs
-//! they name, and everything those start, run without the sandbox, so the
-//! target must not be able to put anything else in their place.
+//! they name, and everything those start, run without the sandbox, so each of
+//! them and every part of the way there must belong to root or the current user
+//! and not be writable by others. The target can still replace a program that
+//! the current user may write.
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
@@ -29,13 +31,15 @@ pub struct Unsandboxed {
 /// that is wrong aborts the launch.
 #[cfg(target_os = "macos")]
 pub fn resolve(entries: &[PathBuf]) -> Result<Vec<Unsandboxed>> {
-    resolve_in(&Host, entries)
+    // SAFETY: `geteuid` cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    resolve_in(&Host, entries, euid)
 }
 
-fn resolve_in(fs: &impl View, entries: &[PathBuf]) -> Result<Vec<Unsandboxed>> {
+fn resolve_in(fs: &impl View, entries: &[PathBuf], euid: u32) -> Result<Vec<Unsandboxed>> {
     let mut found: Vec<Unsandboxed> = Vec::new();
     for entry in entries {
-        let Some((file, id)) = walk(fs, entry, entry)? else {
+        let Some((file, id)) = walk(fs, entry, entry, euid)? else {
             util::verbose(format_args!(
                 "unsandboxed_executables: {} does not exist, left out",
                 show(entry)
@@ -49,7 +53,7 @@ fn resolve_in(fs: &impl View, entries: &[PathBuf]) -> Result<Vec<Unsandboxed>> {
             .canonicalize(&file)
             .map_err(|error| cannot(entry, "resolve", &file, &error))?;
         ensure!(
-            walk(fs, entry, &real)? == Some((real.clone(), id)),
+            walk(fs, entry, &real, euid)? == Some((real.clone(), id)),
             "unsandboxed_executables: {} changed while it was checked",
             show(entry)
         );
@@ -133,13 +137,18 @@ impl View for Host {
 /// Follow `path` from `/` as the kernel would, checking every directory, link
 /// and the file it ends at; returns that file without links, and its identity.
 /// `None`: it does not exist, though every part of it that does is safe.
-fn walk(fs: &impl View, entry: &Path, path: &Path) -> Result<Option<(PathBuf, (u64, u64))>> {
+fn walk(
+    fs: &impl View,
+    entry: &Path,
+    path: &Path,
+    euid: u32,
+) -> Result<Option<(PathBuf, (u64, u64))>> {
     let root = Path::new("/");
     let mut at = root.to_path_buf();
     let meta = fs
         .lstat(root)
         .map_err(|error| cannot(entry, "look at", root, &error))?;
-    check(entry, root, &meta)?;
+    check(entry, root, &meta, euid)?;
     let mut todo = Vec::new();
     push(&mut todo, path);
     let mut links = 0;
@@ -161,8 +170,9 @@ fn walk(fs: &impl View, entry: &Path, path: &Path) -> Result<Option<(PathBuf, (u
         };
         if meta.kind == Kind::Link {
             // Replacing a link takes write access to its directory.
-            if meta.uid != 0 {
-                return Err(is(entry, &next, "is a symbolic link not owned by root"));
+            if meta.uid != 0 && meta.uid != euid {
+                let problem = "is a symbolic link not owned by root or the current user";
+                return Err(is(entry, &next, problem));
             }
             links += 1;
             ensure!(
@@ -179,7 +189,7 @@ fn walk(fs: &impl View, entry: &Path, path: &Path) -> Result<Option<(PathBuf, (u
             push(&mut todo, &target);
             continue;
         }
-        check(entry, &next, &meta)?;
+        check(entry, &next, &meta, euid)?;
         match meta.kind {
             Kind::Dir => at = next,
             // Where a directory is needed: the kernel says ENOTDIR.
@@ -212,13 +222,14 @@ fn push(todo: &mut Vec<OsString>, path: &Path) {
     }
 }
 
-/// Only root may change what a directory holds or what a file contains.
-fn check(entry: &Path, at: &Path, meta: &Meta) -> Result<()> {
-    if meta.uid != 0 {
-        return Err(is(entry, at, "is not owned by root"));
+/// A directory or file must belong to root or the current user. Its group may
+/// write it (`/Applications` and Homebrew's directories are `0775`), others not.
+fn check(entry: &Path, at: &Path, meta: &Meta, euid: u32) -> Result<()> {
+    if meta.uid != 0 && meta.uid != euid {
+        return Err(is(entry, at, "is not owned by root or the current user"));
     }
-    if meta.mode & 0o022 != 0 {
-        return Err(is(entry, at, "is writable by its group or by others"));
+    if meta.mode & 0o002 != 0 {
+        return Err(is(entry, at, "is writable by others"));
     }
     Ok(())
 }
@@ -262,9 +273,15 @@ fn cannot(entry: &Path, verb: &str, at: &Path, error: &io::Error) -> anyhow::Err
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    use crate::tempdir::TempDir;
     use std::collections::{BTreeMap, BTreeSet};
 
     const EACCES: i32 = libc::EACCES;
+    /// The current user, unless a test says otherwise.
+    const ME: u32 = 501;
+    /// Somebody else.
+    const OTHER: u32 = 502;
 
     /// A made-up file system that answers like `lstat`, `readlink` and
     /// `realpath`. Paths not in it do not exist.
@@ -282,7 +299,7 @@ mod tests {
 
     impl Tree {
         /// Root-owned and safe, as on macOS: `/tmp` leads to a sticky `1777`
-        /// directory, `/Users/me` belongs to the user.
+        /// directory, `/Users/me` belongs to the user, `/Users/other` does not.
         fn system() -> Self {
             let mut tree = Self::default();
             for dir in [
@@ -300,7 +317,8 @@ mod tests {
                 tree.add(dir, Kind::Dir, 0, 0o755);
             }
             tree.add("/private/tmp", Kind::Dir, 0, 0o1777)
-                .add("/Users/me", Kind::Dir, 501, 0o755)
+                .add("/Users/me", Kind::Dir, ME, 0o755)
+                .add("/Users/other", Kind::Dir, OTHER, 0o755)
                 .add("/bin/ps", Kind::File, 0, 0o4755)
                 .add("/usr/bin/top", Kind::File, 0, 0o4555)
                 .link("/tmp", 0, "private/tmp")
@@ -364,8 +382,12 @@ mod tests {
     }
 
     fn run(tree: &Tree, entries: &[&str]) -> Result<Vec<Unsandboxed>> {
+        run_as(ME, tree, entries)
+    }
+
+    fn run_as(euid: u32, tree: &Tree, entries: &[&str]) -> Result<Vec<Unsandboxed>> {
         let entries: Vec<PathBuf> = entries.iter().map(PathBuf::from).collect();
-        resolve_in(tree, &entries)
+        resolve_in(tree, &entries, euid)
     }
 
     fn refused(tree: &Tree, entry: &str) -> String {
@@ -413,83 +435,214 @@ mod tests {
     }
 
     #[test]
-    fn a_link_not_owned_by_root_is_refused() {
+    fn a_homebrew_program_is_found_through_its_relative_link() {
         let mut tree = Tree::system();
-        tree.link("/usr/local/bin/ps", 501, "/bin/ps")
-            .link("/opt/tools", 501, "/usr/bin");
-        assert_eq!(
-            refused(&tree, "/usr/local/bin/ps"),
-            "unsandboxed_executables: /usr/local/bin/ps is a symbolic link not owned by root"
+        for (dir, mode) in [
+            ("/opt/homebrew", 0o755),
+            ("/opt/homebrew/bin", 0o775),
+            ("/opt/homebrew/Cellar", 0o775),
+            ("/opt/homebrew/Cellar/htop", 0o755),
+            ("/opt/homebrew/Cellar/htop/3.4.1", 0o755),
+            ("/opt/homebrew/Cellar/htop/3.4.1/bin", 0o755),
+        ] {
+            tree.add(dir, Kind::Dir, ME, mode);
+        }
+        let real = "/opt/homebrew/Cellar/htop/3.4.1/bin/htop";
+        tree.add(real, Kind::File, ME, 0o555).link(
+            "/opt/homebrew/bin/htop",
+            ME,
+            "../Cellar/htop/3.4.1/bin/htop",
         );
         assert_eq!(
-            refused(&tree, "/opt/tools/top"),
-            "unsandboxed_executables: /opt/tools/top: /opt/tools is a symbolic link not owned by root"
+            run(&tree, &["/opt/homebrew/bin/htop"]).unwrap(),
+            [program("/opt/homebrew/bin/htop", real)]
         );
     }
 
     #[test]
-    fn a_directory_not_owned_by_root_is_refused() {
+    fn a_program_in_applications_is_accepted() {
         let mut tree = Tree::system();
-        tree.add("/opt/homebrew", Kind::Dir, 501, 0o755)
+        tree.add("/Applications", Kind::Dir, 0, 0o775)
+            .add("/Applications/root", Kind::File, 0, 0o755)
+            .add("/Applications/Tool.app", Kind::Dir, ME, 0o755)
+            .add("/Applications/Tool.app/tool", Kind::File, ME, 0o755);
+        assert_eq!(
+            run(
+                &tree,
+                &["/Applications/root", "/Applications/Tool.app/tool"]
+            )
+            .unwrap(),
+            [
+                program("/Applications/root", "/Applications/root"),
+                program("/Applications/Tool.app/tool", "/Applications/Tool.app/tool"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_program_of_the_current_user_is_accepted() {
+        let mut tree = Tree::system();
+        tree.add("/Users/me/bin", Kind::Dir, ME, 0o700)
+            .add("/Users/me/bin/tool", Kind::File, ME, 0o755)
+            .link("/Users/me/bin/alias", ME, "tool")
+            .link("/usr/local/bin/tool", ME, "/Users/me/bin/alias");
+        let entries = [
+            "/Users/me/bin/tool",
+            "/Users/me/bin/alias",
+            "/usr/local/bin/tool",
+        ];
+        assert_eq!(
+            run(&tree, &entries).unwrap(),
+            entries.map(|entry| program(entry, "/Users/me/bin/tool"))
+        );
+    }
+
+    #[test]
+    fn a_file_writable_by_its_group_is_accepted() {
+        let mut tree = Tree::system();
+        tree.add("/usr/local/bin/root", Kind::File, 0, 0o775).add(
+            "/usr/local/bin/mine",
+            Kind::File,
+            ME,
+            0o775,
+        );
+        let entries = ["/usr/local/bin/root", "/usr/local/bin/mine"];
+        assert_eq!(
+            run(&tree, &entries).unwrap(),
+            entries.map(|entry| program(entry, entry))
+        );
+    }
+
+    #[test]
+    fn a_link_of_another_user_is_refused() {
+        let mut tree = Tree::system();
+        tree.link("/usr/local/bin/ps", OTHER, "/bin/ps")
+            .link("/opt/tools", OTHER, "/usr/bin");
+        assert_eq!(
+            refused(&tree, "/usr/local/bin/ps"),
+            "unsandboxed_executables: /usr/local/bin/ps is a symbolic link not owned by root or the current user"
+        );
+        assert_eq!(
+            refused(&tree, "/opt/tools/top"),
+            "unsandboxed_executables: /opt/tools/top: /opt/tools is a symbolic link not owned by root or the current user"
+        );
+    }
+
+    #[test]
+    fn a_directory_of_another_user_is_refused() {
+        let mut tree = Tree::system();
+        tree.add("/opt/homebrew", Kind::Dir, OTHER, 0o755)
             .add("/opt/homebrew/bin", Kind::Dir, 0, 0o755)
             .add("/opt/homebrew/bin/htop", Kind::File, 0, 0o755);
         assert_eq!(
             refused(&tree, "/opt/homebrew/bin/htop"),
-            "unsandboxed_executables: /opt/homebrew/bin/htop: /opt/homebrew is not owned by root"
+            "unsandboxed_executables: /opt/homebrew/bin/htop: /opt/homebrew is not owned by root or the current user"
         );
         // As root's files look from inside a user namespace.
         tree.add("/", Kind::Dir, 65534, 0o755);
         assert_eq!(
             refused(&tree, "/bin/ps"),
-            "unsandboxed_executables: /bin/ps: / is not owned by root"
+            "unsandboxed_executables: /bin/ps: / is not owned by root or the current user"
         );
     }
 
     #[test]
-    fn a_directory_writable_by_its_group_or_by_others_is_refused() {
+    fn a_file_of_another_user_is_refused() {
         let mut tree = Tree::system();
-        tree.add("/Applications", Kind::Dir, 0, 0o775)
-            .add("/Applications/tool", Kind::File, 0, 0o755)
-            .add("/opt/shared", Kind::Dir, 0, 0o757)
+        tree.add("/usr/local/bin/theirs", Kind::File, OTHER, 0o755)
+            .link("/usr/local/bin/alias", 0, "theirs");
+        assert_eq!(
+            refused(&tree, "/usr/local/bin/theirs"),
+            "unsandboxed_executables: /usr/local/bin/theirs is not owned by root or the current user"
+        );
+        assert_eq!(
+            refused(&tree, "/usr/local/bin/alias"),
+            "unsandboxed_executables: /usr/local/bin/alias: /usr/local/bin/theirs is not owned by root or the current user"
+        );
+    }
+
+    #[test]
+    fn a_directory_writable_by_others_is_refused() {
+        let mut tree = Tree::system();
+        tree.add("/opt/shared", Kind::Dir, 0, 0o757)
             .add("/opt/shared/tool", Kind::File, 0, 0o755)
-            .add("/private/tmp/ps", Kind::File, 0, 0o4755);
+            .add("/opt/open", Kind::Dir, 0, 0o777)
+            .add("/opt/open/tool", Kind::File, 0, 0o755)
+            .add("/Users/me/shared", Kind::Dir, ME, 0o757)
+            .add("/Users/me/shared/tool", Kind::File, ME, 0o755)
+            .add("/Users/me/open", Kind::Dir, ME, 0o777)
+            .add("/Users/me/open/tool", Kind::File, ME, 0o755)
+            .add("/private/tmp/ps", Kind::File, 0, 0o4755)
+            .add("/private/tmp/mine", Kind::File, ME, 0o755);
         for (entry, dir) in [
-            ("/Applications/tool", "/Applications"),
             ("/opt/shared/tool", "/opt/shared"),
+            ("/opt/open/tool", "/opt/open"),
+            ("/Users/me/shared/tool", "/Users/me/shared"),
+            ("/Users/me/open/tool", "/Users/me/open"),
             ("/tmp/ps", "/private/tmp"),
+            ("/tmp/mine", "/private/tmp"),
         ] {
             assert_eq!(
                 refused(&tree, entry),
-                format!(
-                    "unsandboxed_executables: {entry}: {dir} is writable by its group or by others"
-                )
+                format!("unsandboxed_executables: {entry}: {dir} is writable by others")
             );
         }
     }
 
     #[test]
-    fn the_file_must_be_owned_by_root_and_writable_by_nobody_else() {
+    fn a_file_writable_by_others_is_refused() {
         let mut tree = Tree::system();
-        tree.add("/usr/local/bin/mine", Kind::File, 501, 0o755)
-            .add("/usr/local/bin/group", Kind::File, 0, 0o775)
-            .add("/usr/local/bin/others", Kind::File, 0, 0o4757)
+        tree.add("/usr/local/bin/root", Kind::File, 0, 0o4757)
+            .add("/usr/local/bin/mine", Kind::File, ME, 0o777)
             .link("/usr/local/bin/alias", 0, "mine");
         let refusals = [
+            "/usr/local/bin/root",
             "/usr/local/bin/mine",
-            "/usr/local/bin/group",
-            "/usr/local/bin/others",
             "/usr/local/bin/alias",
         ]
         .map(|entry| refused(&tree, entry));
         assert_eq!(
             refusals,
             [
-                "unsandboxed_executables: /usr/local/bin/mine is not owned by root",
-                "unsandboxed_executables: /usr/local/bin/group is writable by its group or by others",
-                "unsandboxed_executables: /usr/local/bin/others is writable by its group or by others",
-                "unsandboxed_executables: /usr/local/bin/alias: /usr/local/bin/mine is not owned by root",
+                "unsandboxed_executables: /usr/local/bin/root is writable by others",
+                "unsandboxed_executables: /usr/local/bin/mine is writable by others",
+                "unsandboxed_executables: /usr/local/bin/alias: /usr/local/bin/mine is writable by others",
             ]
         );
+    }
+
+    #[test]
+    fn the_euid_says_who_the_current_user_is() {
+        let mut tree = Tree::system();
+        // One part of each belongs to `ME`: a directory, the file, a link.
+        tree.add("/Users/me/tool", Kind::File, 0, 0o755)
+            .add("/usr/local/bin/mine", Kind::File, ME, 0o755)
+            .link("/usr/local/bin/ps", ME, "/bin/ps");
+        let entries = ["/Users/me/tool", "/usr/local/bin/mine", "/usr/local/bin/ps"];
+        assert_eq!(
+            run_as(ME, &tree, &entries).unwrap(),
+            [
+                program("/Users/me/tool", "/Users/me/tool"),
+                program("/usr/local/bin/mine", "/usr/local/bin/mine"),
+                program("/usr/local/bin/ps", "/bin/ps"),
+            ]
+        );
+        for euid in [OTHER, 0] {
+            let refusals =
+                entries.map(|entry| run_as(euid, &tree, &[entry]).unwrap_err().to_string());
+            assert_eq!(
+                refusals,
+                [
+                    "unsandboxed_executables: /Users/me/tool: /Users/me is not owned by root or the current user",
+                    "unsandboxed_executables: /usr/local/bin/mine is not owned by root or the current user",
+                    "unsandboxed_executables: /usr/local/bin/ps is a symbolic link not owned by root or the current user",
+                ]
+            );
+            assert_eq!(
+                run_as(euid, &tree, &["/bin/ps"]).unwrap(),
+                [program("/bin/ps", "/bin/ps")]
+            );
+        }
     }
 
     #[test]
@@ -525,7 +678,12 @@ mod tests {
 
     #[test]
     fn a_missing_file_below_safe_directories_is_left_out() {
-        let entries = ["/usr/bin/px-none", "/usr/px-none/tool", "/bin/ps"];
+        let entries = [
+            "/usr/bin/px-none",
+            "/usr/px-none/tool",
+            "/Users/me/bin/tool",
+            "/bin/ps",
+        ];
         let found = run(&Tree::system(), &entries).unwrap();
         assert_eq!(found, [program("/bin/ps", "/bin/ps")]);
     }
@@ -535,22 +693,28 @@ mod tests {
         let tree = Tree::system();
         assert_eq!(
             refused(&tree, "/tmp/px-none"),
-            "unsandboxed_executables: /tmp/px-none: /private/tmp is writable by its group or by others"
+            "unsandboxed_executables: /tmp/px-none: /private/tmp is writable by others"
         );
         assert_eq!(
-            refused(&tree, "/Users/me/bin/ps"),
-            "unsandboxed_executables: /Users/me/bin/ps: /Users/me is not owned by root"
+            refused(&tree, "/Users/other/bin/ps"),
+            "unsandboxed_executables: /Users/other/bin/ps: /Users/other is not owned by root or the current user"
         );
     }
 
     #[test]
     fn a_file_where_a_directory_is_needed_means_no_such_file_if_it_is_safe() {
         let mut tree = Tree::system();
-        tree.add("/usr/local/bin/mine", Kind::File, 501, 0o755);
-        assert_eq!(run(&tree, &["/bin/ps/tool"]).unwrap(), Vec::new());
+        tree.add("/usr/local/bin/mine", Kind::File, ME, 0o755).add(
+            "/usr/local/bin/theirs",
+            Kind::File,
+            OTHER,
+            0o755,
+        );
+        let missing = ["/bin/ps/tool", "/usr/local/bin/mine/tool"];
+        assert_eq!(run(&tree, &missing).unwrap(), Vec::new());
         assert_eq!(
-            refused(&tree, "/usr/local/bin/mine/tool"),
-            "unsandboxed_executables: /usr/local/bin/mine/tool: /usr/local/bin/mine is not owned by root"
+            refused(&tree, "/usr/local/bin/theirs/tool"),
+            "unsandboxed_executables: /usr/local/bin/theirs/tool: /usr/local/bin/theirs is not owned by root or the current user"
         );
     }
 
@@ -559,15 +723,17 @@ mod tests {
         let mut tree = Tree::system();
         tree.link("/usr/local/bin/gone", 0, "/usr/local/libexec/gone")
             .link("/private/tmp/gone", 0, "/bin/px-none")
-            .link("/usr/local/bin/away", 0, "/Users/me/away");
-        assert_eq!(run(&tree, &["/usr/local/bin/gone"]).unwrap(), Vec::new());
+            .link("/usr/local/bin/home", 0, "/Users/me/away")
+            .link("/usr/local/bin/away", 0, "/Users/other/away");
+        let missing = ["/usr/local/bin/gone", "/usr/local/bin/home"];
+        assert_eq!(run(&tree, &missing).unwrap(), Vec::new());
         assert_eq!(
             refused(&tree, "/tmp/gone"),
-            "unsandboxed_executables: /tmp/gone: /private/tmp is writable by its group or by others"
+            "unsandboxed_executables: /tmp/gone: /private/tmp is writable by others"
         );
         assert_eq!(
             refused(&tree, "/usr/local/bin/away"),
-            "unsandboxed_executables: /usr/local/bin/away: /Users/me is not owned by root"
+            "unsandboxed_executables: /usr/local/bin/away: /Users/other is not owned by root or the current user"
         );
     }
 
@@ -636,13 +802,13 @@ mod tests {
 
     #[test]
     fn an_entry_that_is_a_share_link_is_not_shown() {
-        let link = "/Users/me/vless://user@host:443";
+        let link = "/Users/other/vless://user@host:443";
         assert_eq!(show(Path::new(link)), "<share link>");
         assert_eq!(show(Path::new("/bin/ps")), "/bin/ps");
         let mut tree = Tree::system();
         assert_eq!(
             refused(&tree, link),
-            "unsandboxed_executables: <share link> is not owned by root"
+            "unsandboxed_executables: <share link> is not owned by root or the current user"
         );
         tree.refused.insert("/Users".into(), EACCES);
         assert_eq!(
@@ -724,7 +890,7 @@ mod tests {
             refusals,
             [
                 "unsandboxed_executables: /usr/local/bin/top changed while it was checked",
-                "unsandboxed_executables: /usr/bin/top: /private/tmp is writable by its group or by others",
+                "unsandboxed_executables: /usr/bin/top: /private/tmp is writable by others",
                 "unsandboxed_executables: cannot resolve /bin/ps: Permission denied (os error 13)",
             ]
         );
@@ -753,21 +919,39 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn on_this_mac_ps_and_sh_are_accepted_and_a_file_of_the_user_is_not() {
+    fn on_this_mac_a_file_of_the_user_is_accepted_but_not_below_tmp() {
         let entries = ["/bin/ps".into(), "/bin/sh".into()];
         assert_eq!(
             resolve(&entries).unwrap(),
             [program("/bin/ps", "/bin/ps"), program("/bin/sh", "/bin/sh")]
         );
-        let dir = crate::tempdir::TempDir::new().unwrap();
+
+        // The user's own directory below /var/folders, whatever `TMPDIR` says.
+        let output = std::process::Command::new("/usr/bin/getconf")
+            .arg("DARWIN_USER_TEMP_DIR")
+            .output()
+            .unwrap();
+        let base = String::from_utf8(output.stdout).unwrap();
+        let dir = TempDir::new_in(Path::new(base.trim_end())).unwrap();
         dir.write("tool", b"").unwrap();
-        let file = dir.path().join("tool");
-        let error = resolve(std::slice::from_ref(&file))
-            .unwrap_err()
-            .to_string();
-        let start = format!("unsandboxed_executables: {}", file.display());
-        let unsafe_part = error.ends_with(" is not owned by root")
-            || error.ends_with(" is writable by its group or by others");
-        assert!(error.starts_with(&start) && unsafe_part, "{error}");
+        let path = dir.path().join("tool");
+        let real = path.canonicalize().unwrap();
+        assert_eq!(
+            resolve(std::slice::from_ref(&path)).unwrap(),
+            [Unsandboxed { path, real }]
+        );
+
+        let dir = TempDir::new_in(Path::new("/tmp")).unwrap();
+        dir.write("tool", b"").unwrap();
+        let path = dir.path().join("tool");
+        assert_eq!(
+            resolve(std::slice::from_ref(&path))
+                .unwrap_err()
+                .to_string(),
+            format!(
+                "unsandboxed_executables: {}: /private/tmp is writable by others",
+                path.display()
+            )
+        );
     }
 }
